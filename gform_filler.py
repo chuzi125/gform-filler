@@ -161,8 +161,18 @@ def cookie_diagnostic(raw=None):
     entries, dropped = parse_cookies(
         _GOOGLE_COOKIE_RAW if raw is None else raw)
     names = [n for n, _ in entries]
+    raw = _GOOGLE_COOKIE_RAW if raw is None else raw
     if not names:
-        return "GOOGLE_COOKIE: none parsed (env empty/unparseable)."
+        if not (raw or "").strip():
+            return "GOOGLE_COOKIE: env is EMPTY on the host."
+        if dropped:
+            return ("GOOGLE_COOKIE: all %d cookies dropped: %s."
+                    % (len(dropped),
+                       ", ".join("%s(%s)" % d for d in dropped)))
+        return ("GOOGLE_COOKIE: env set (%d chars, starts %r) but "
+                "no name/value pairs parsed — wrong format "
+                "(encrypted export?). Paste plain JSON array or "
+                "header string." % (len(raw.strip()), raw.strip()[:1]))
     missing = [c for c in CORE_COOKIES if c not in names]
     out = "GOOGLE_COOKIE names sent: %s." % ", ".join(sorted(names))
     if dropped:
