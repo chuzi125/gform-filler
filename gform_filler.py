@@ -157,28 +157,75 @@ def _headers(extra=None):
     return h
 
 
-def fetch(url):
+GATED_MSG = (
+    "login-gated: Google returned its sign-in page to an anonymous "
+    "fetch on every variant tried (short/long link, usp stripped, "
+    "embedded). This form is public to signed-in Google accounts, "
+    "not to anonymous visitors — owner setting is verified-email / "
+    "limit-1-response / organisation-only. It opens in Chrome "
+    "because Chrome is signed in. Fix: set GOOGLE_COOKIE env on "
+    "the host to a signed-in Google session, or owner turns off "
+    "that setting. Truly anonymous-public forms open fine here.")
+
+def _variants(url):
+    """Fetch variants: as pasted, usp stripped, embedded. Deduped."""
+    out = [url]
+    p = urllib.parse.urlparse(url)
+    if "/viewform" in p.path:
+        base = urllib.parse.urlunparse((p.scheme, p.netloc, p.path,
+                                        "", "", ""))
+        out += [base, base + "?embedded=true"]
+    seen, uniq = set(), []
+    for u in out:
+        if u not in seen:
+            seen.add(u); uniq.append(u)
+    return uniq
+
+
+def _fetch_once(url, opener):
+    req = urllib.request.Request(url, headers=_headers())
+    with opener.open(req, timeout=TIMEOUT) as r:
+        return r.geturl(), r.read().decode("utf-8", errors="ignore")
+
+
+def fetch(url, opener=None):
     """GET with cookie jar (forms.gle -> docs.google.com redirects set
-    cookies Google expects back). Returns (final_url, html)."""
-    last = None
-    for _ in range(2):  # one retry: a single timeout must not cost the form
-        req = urllib.request.Request(url, headers=_headers())
+    cookies Google expects back). Tries link variants before calling
+    a form login-gated. Returns (final_url, html)."""
+    opener = opener or _opener()
+    candidates, tried, last = _variants(url), set(), None
+    while candidates:
+        cand = candidates.pop(0)
+        if cand in tried:
+            continue
+        tried.add(cand)
         try:
-            with _opener().open(req, timeout=TIMEOUT) as r:
-                return r.geturl(), r.read().decode("utf-8", errors="ignore")
+            final, html = _fetch_once(cand, opener)
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="ignore").lower()
             if e.code in (401, 403) or any(m in body
                                            for m in SIGNIN_MARKERS):
-                raise RuntimeError(
-                    "login-gated: form requires Google sign-in "
-                    "(HTTP %s) — anonymous fetch cannot open it. "
-                    "Set GOOGLE_COOKIE env to a signed-in session, "
-                    "or use a form open to anyone." % e.code)
+                # forms.gle 401 reveals the long URL: try its variants
+                for v in _variants(e.geturl()):
+                    if v not in tried:
+                        candidates.append(v)
+                last = RuntimeError(GATED_MSG)
+                continue
+            if last is not None and "login-gated" in str(last):
+                continue  # variant 404 etc. doesn't undo the gate
             raise RuntimeError("fetch HTTP %s" % e.code)
         except Exception as e:  # noqa: BLE001
-            last = e
-    raise RuntimeError("fetch failed: %s" % last)
+            last = RuntimeError("fetch failed: %s" % e)
+            continue
+        if "accounts.google.com" in final or any(
+                m in html.lower() for m in SIGNIN_MARKERS):
+            for v in _variants(cand):
+                if v not in tried:
+                    candidates.append(v)
+            last = RuntimeError(GATED_MSG)
+            continue
+        return final, html
+    raise last or RuntimeError("fetch failed")
 
 
 # ------------------------------------------------------------------ parse
@@ -251,8 +298,7 @@ def check_page(final_url, html):
     if "accounts.google.com" in final_url or \
             "sign in - google accounts" in low or \
             any(m in low for m in SIGNIN_MARKERS):
-        return ("login-gated: form requires Google sign-in — "
-                "set GOOGLE_COOKIE env or use a form open to anyone")
+        return GATED_MSG
     if "no longer accepting" in low:
         return "form closed (no longer accepting responses)"
     for marker in CAPTCHA:
@@ -285,7 +331,7 @@ def pick_field(fields, label_contains=None):
 
 # ----------------------------------------------------------------- submit
 
-def submit(form_url, entry, value):
+def submit(form_url, entry, value, opener=None):
     if "/viewform" in form_url:
         action = form_url.split("/viewform")[0] + "/formResponse"
     elif "/formResponse" in form_url:
@@ -301,7 +347,7 @@ def submit(form_url, entry, value):
         "Content-Type": "application/x-www-form-urlencoded",
         "Referer": form_url}))
     try:
-        with _opener().open(req, timeout=TIMEOUT) as r:
+        with (opener or _opener()).open(req, timeout=TIMEOUT) as r:
             status, final = r.status, r.geturl()
             text = r.read().decode("utf-8", errors="ignore")
     except urllib.error.HTTPError as e:
@@ -336,8 +382,9 @@ def fill(url, value, dry_run=False, label_contains=None, dedup=None):
             log({"form": form_key(url), "outcome": "dedup"})
             return 2, "dedup", "same form + value already submitted"
         claimed = True
+    opener = _opener()  # one session: fetch cookies carry to submit
     try:
-        final_url, html = fetch(url)
+        final_url, html = fetch(url, opener=opener)
     except Exception as e:  # noqa: BLE001
         if claimed:
             dedup.finish(key, "aborted_pre_submit", str(e))
@@ -360,7 +407,8 @@ def fill(url, value, dry_run=False, label_contains=None, dedup=None):
         log({"form": form_key(url), "outcome": "dry_run", "detail": detail})
         return 0, "dry_run", detail
 
-    ok, detail, unknown = submit(final_url, field["entry"], value)
+    ok, detail, unknown = submit(final_url, field["entry"], value,
+                                 opener=opener)
     dedup.finish(key, "submitted" if ok else
                  ("unknown" if unknown else "aborted_pre_submit"), detail)
     log({"form": form_key(url), "outcome": "submitted" if ok else "failed",
