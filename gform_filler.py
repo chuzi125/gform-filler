@@ -70,7 +70,7 @@ def _cookie_pair(name, value):
 # Core Google session cookies. __Secure-* names are kept verbatim:
 # the parser never strips underscores/hyphens (verified by tests).
 CORE_COOKIES = ("SID", "HSID", "SSID", "APISID", "SAPISID",
-                "__Secure-1PSID", "__Secure-3PSID")
+                "__Secure-1PSID", "__Secure-3PSID", "LSID")
 _GOOGLE_DOMAIN = re.compile(r"(^|\.)google\.[a-z]{2,}(\.[a-z]{2})?$")
 
 
