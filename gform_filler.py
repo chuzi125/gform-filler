@@ -325,9 +325,18 @@ class _MergingCookieProcessor(urllib.request.HTTPCookieProcessor):
     https_request = http_request
 
 
+PROXY = os.environ.get("GFORM_PROXY", "")
+def set_proxy(url):
+    global PROXY
+    PROXY = (url or "").strip()
+    return "proxy set" if PROXY else "proxy cleared (direct)"
+
 def _opener():
     jar = http.cookiejar.CookieJar()
-    return urllib.request.build_opener(_MergingCookieProcessor(jar))
+    handlers=[_MergingCookieProcessor(jar)]
+    if PROXY:
+        handlers.append(urllib.request.ProxyHandler({"http":PROXY,"https":PROXY}))
+    return urllib.request.build_opener(*handlers)
 
 
 def _headers(extra=None):

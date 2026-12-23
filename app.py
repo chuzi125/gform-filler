@@ -22,7 +22,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from gform_filler import fill, set_cookie, cookie_diagnostic
+from gform_filler import fill, set_cookie, cookie_diagnostic, set_proxy
 _COOKIE_CHUNKS=[]
 
 PASSWORD = os.environ.get("LANDING_PASSWORD", "")
@@ -58,6 +58,9 @@ li{margin:.3rem 0;word-break:break-word}.ok{color:#7e7}.bad{color:#f88}.dup{colo
 <textarea id="cookie" rows="4" placeholder="Paste cookie chunk"></textarea>
 <button id="addcookie">Add chunk</button><button id="clearcookie">Clear cookie</button>
 <div id="cookiestatus"></div>
+<label>Proxy (your own laptop/phone only, http://host:port)</label>
+<input id="proxy" placeholder="http://100.x.x.x:8888">
+<button id="setproxy">Set proxy</button><div id="proxystatus"></div>
 <script>
 const $=id=>document.getElementById(id);
 function parseEntries(s){const seen=new Set(),out=[];
@@ -88,6 +91,7 @@ async function run(dry){
 $('dry').onclick=()=>run(true);$('go').onclick=()=>run(false);
 async function cookieOp(op){const r=await fetch('/api/cookie',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,chunk:$('cookie').value})});const d=await r.json();$('cookiestatus').textContent=d.status||d.error||'';if(op=='add')$('cookie').value='';}
 $('addcookie').onclick=()=>cookieOp('add');$('clearcookie').onclick=()=>cookieOp('clear');
+$('setproxy').onclick=async()=>{const r=await fetch('/api/proxy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({proxy:$('proxy').value})});const d=await r.json();$('proxystatus').textContent=d.status||d.error||'';};
 </script></body></html>"""
 
 LOGIN = """<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -212,6 +216,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"chunks": len(_COOKIE_CHUNKS),
                 "chars": sum(len(c) for c in _COOKIE_CHUNKS),
                 "status": status})
+        if path == "/api/proxy":
+            if not self.authed():
+                return self.send_json({"error": "login required"}, 401)
+            try:
+                req = json.loads(body or b"{}")
+            except Exception:
+                return self.send_json({"error": "bad JSON"}, 400)
+            proxy = str(req.get("proxy") or "").strip()
+            if proxy and not proxy.startswith(("http://", "https://")):
+                return self.send_json({"error": "proxy must start http://"}, 400)
+            return self.send_json({"status": set_proxy(proxy)})
         if path == "/api/fill":
             if not self.authed():
                 return self.send_json({"error": "login required"}, 401)
