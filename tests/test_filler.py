@@ -102,6 +102,25 @@ def main():
     code, out, _ = gf.fill(one, "NewVal", label_contains="twitter")
     check("label mismatch abort", code == 1 and out == "aborted")
 
+    # GOOGLE_COOKIE formats: header string + JSON export array.
+    check("cookie header string passes through",
+          gf.normalize_cookie("SID=a; HSID=b") == "SID=a; HSID=b")
+    check("cookie JSON array converted, foreign domain dropped",
+          gf.normalize_cookie(json.dumps([
+              {"name": "SID", "value": "a", "domain": ".google.com"},
+              {"name": "OSID", "value": "c", "domain": ".docs.google.com"},
+              {"name": "X", "value": "y", "domain": ".example.com"},
+          ])) == "SID=a; OSID=c")
+    check("cookie JSON with newlines no invalid header",
+          "\n" not in gf.normalize_cookie(
+              '[\n{\n"name": "SID",\n"value": "a"\n}\n]'))
+    check("cookie empty/garbage -> empty",
+          gf.normalize_cookie("") == ""
+          and gf.normalize_cookie("not a cookie") == "")
+    check("redact strips cookie from errors",
+          "secretval" not in gf._redact(
+              "Invalid header value b'[{\"value\": \"secretval\"}]'"))
+
     srv.shutdown()
     failed = [n for n, ok in checks if not ok]
     print("\n%d/%d passed" % (len(checks) - len(failed), len(checks)))

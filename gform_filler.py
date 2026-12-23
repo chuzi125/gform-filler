@@ -48,7 +48,91 @@ TIMEOUT = 8
 # env (never in code/logs). Needed only for sign-in-restricted forms
 # (limit-1-response / verified-email / org-only), which answer
 # anonymous fetches with HTTP 401 "You must sign in to access".
-GOOGLE_COOKIE = os.environ.get("GOOGLE_COOKIE", "").strip()
+# Accepts a Cookie header string ("SID=...; HSID=...") OR the JSON
+# array cookie-editor extensions export ([{"name":..,"value":..,
+# "domain":..}, ...]) — pasting that JSON raw used to crash the fetch
+# with "Invalid header value". Values are never logged or echoed.
+_GOOGLE_COOKIE_RAW = os.environ.get("GOOGLE_COOKIE", "")
+
+
+def _cookie_pair(name, value):
+    name = str(name or "").strip()
+    value = str(value or "").strip()
+    if not name or not value:
+        return None
+    if any(c in name for c in " \t\r\n;="):
+        return None
+    if any(c in value for c in "\r\n;"):
+        return None
+    return "%s=%s" % (name, value)
+
+
+def normalize_cookie(raw):
+    """Header string or JSON cookie export -> Cookie header value."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    if raw[:1] in "[{":
+        pairs = []
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = None
+        if isinstance(data, dict) and isinstance(
+                data.get("cookies"), list):
+            data = data["cookies"]
+        if isinstance(data, list):
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                domain = str(item.get("domain") or "").lower()
+                if domain and "google.com" not in domain:
+                    continue  # don't send other sites' cookies
+                pair = _cookie_pair(item.get("name"), item.get("value"))
+                if pair and pair not in pairs:
+                    pairs.append(pair)
+            return "; ".join(pairs)
+        if isinstance(data, dict):
+            for name, value in data.items():
+                pair = _cookie_pair(name, value)
+                if pair and pair not in pairs:
+                    pairs.append(pair)
+            return "; ".join(pairs)
+        # Unparseable JSON-ish paste: salvage name/value pairs only.
+        for name, value in re.findall(
+                r'"name"\s*:\s*"([^"]+)"\s*,\s*"value"\s*:\s*"([^"]*)"',
+                raw):
+            pair = _cookie_pair(name, value)
+            if pair and pair not in pairs:
+                pairs.append(pair)
+        return "; ".join(pairs)
+    # Header string: drop optional "Cookie:" prefix + all newlines.
+    raw = re.sub(r"(?i)^cookie\s*:\s*", "", raw)
+    parts = []
+    for chunk in re.split(r"[;\r\n]+", raw):
+        chunk = chunk.strip()
+        if "=" not in chunk:
+            continue
+        name, value = chunk.split("=", 1)
+        pair = _cookie_pair(name, value)
+        if pair and pair not in parts:
+            parts.append(pair)
+    return "; ".join(parts)
+
+
+GOOGLE_COOKIE = normalize_cookie(_GOOGLE_COOKIE_RAW)
+
+
+def _redact(text):
+    """Strip cookie material from error text before it is shown/logged."""
+    out = str(text)
+    for secret in (_GOOGLE_COOKIE_RAW.strip(), GOOGLE_COOKIE):
+        if secret and len(secret) > 8:
+            out = out.replace(secret, "[cookie redacted]")
+    # urllib echoes the offending header bytes; cut anything after it.
+    out = re.sub(r"Invalid header value.*", "invalid cookie header",
+                 out, flags=re.S)
+    return out
 SIGNIN_MARKERS = ("you must sign in to access",
                   "sign in to your google account",
                   "allow google forms access to your necessary cookies")
@@ -215,7 +299,7 @@ def fetch(url, opener=None):
                 continue  # variant 404 etc. doesn't undo the gate
             raise RuntimeError("fetch HTTP %s" % e.code)
         except Exception as e:  # noqa: BLE001
-            last = RuntimeError("fetch failed: %s" % e)
+            last = RuntimeError("fetch failed: %s" % _redact(e))
             continue
         if "accounts.google.com" in final or any(
                 m in html.lower() for m in SIGNIN_MARKERS):
@@ -355,7 +439,7 @@ def submit(form_url, entry, value, opener=None):
     except Exception as e:  # noqa: BLE001
         # Outcome unknown: the entry may have landed. Caller must keep
         # the dedup record so we never submit it twice.
-        return False, "submit outcome unknown: %s" % e, True
+        return False, "submit outcome unknown: %s" % _redact(e), True
     low = text.lower()
     if "accounts.google.com" in final:
         return False, "submit hit Google sign-in", False
