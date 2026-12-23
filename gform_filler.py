@@ -471,7 +471,9 @@ def _label_before(html, pos):
     lines = [ln.strip() for ln in html_lib.unescape(window).split("\n")]
     for line in reversed([ln for ln in lines if ln]):
         if 1 < len(line) <= 120 and line not in ("*", "Required") \
-                and not line.startswith("http"):
+                and not line.startswith("http") \
+                and "[null" not in line and "%.@" not in line \
+                and not line.startswith("["):
             return line
     return ""
 
@@ -482,7 +484,7 @@ def parse_fields(html):
 
     def ensure(entry):
         if entry not in fields:
-            fields[entry] = {"entry": entry, "label": "", "kind": "text"}
+            fields[entry] = {"entry": entry, "label": "", "kind": "text", "required": False}
             order.append(entry)
         return fields[entry]
 
@@ -495,6 +497,8 @@ def parse_fields(html):
         if itype in ("hidden", "submit", "button"):
             continue
         f = ensure(em.group(1))
+        if " required" in m.group(0) or attrs.get("aria-required") == "true":
+            f["required"] = True
         f["kind"] = itype if itype in ("radio", "checkbox", "file",
                                        "password") else "text"
         if not f["label"]:
@@ -540,11 +544,26 @@ def pick_field(fields, label_contains=None):
     if not fields:
         return None, "no fillable field found"
     if len(fields) > 1:
-        return None, ("multi-field form (%d fields: %s) — abort, "
-                      "this filler is one-field only"
-                      % (len(fields),
-                         ", ".join(f["label"] or f["entry"] for f in fields)))
-    f = fields[0]
+        text = [f for f in fields if f["kind"] == "text"]
+        named = [f for f in text if re.search(
+            r"user ?name|goka|twitter|handle", (f["label"] or ""), re.I)]
+        listing = "; ".join("%s [%s%s]" % (
+            f["label"] or f["entry"], f["kind"],
+            ", required" if f.get("required") else "") for f in fields)
+        if len(named) != 1:
+            return None, ("multi-field form (%d fields: %s) — no single "
+                          "username field, abort" % (len(fields), listing))
+        others = [f for f in fields if f is not named[0]]
+        req = [f for f in others if f.get("required")]
+        if req:
+            return None, ("username field found (%s) but other required "
+                          "fields need values: %s — abort, nothing sent"
+                          % (named[0]["label"], listing))
+        f = named[0]
+        f["others"] = listing
+        # fall through to blocked/label checks below
+    if len(fields) == 1:
+        f = fields[0]
     if f["kind"] != "text":
         return None, "single field is %s, not text — abort" % f["kind"]
     label = (f["label"] or "").lower()
