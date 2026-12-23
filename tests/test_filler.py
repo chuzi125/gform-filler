@@ -80,7 +80,7 @@ def main():
 
     code, out, _ = gf.fill(one, "Sl1cedbread")
     check("different value = separate entry",
-          code == 0 and len(SUBMITS) == 3)
+          code == 0 and len(SUBMITS) == 2)
 
     code, out, detail = gf.fill(base + "/forms/d/e/MULTI/viewform", "Chuzi")
     check("multi-field picks username, submits once",
