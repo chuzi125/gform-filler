@@ -546,7 +546,13 @@ def pick_field(fields, label_contains=None):
     if len(fields) > 1:
         text = [f for f in fields if f["kind"] == "text"]
         named = [f for f in text if re.search(
-            r"user ?name|goka|twitter|handle", (f["label"] or ""), re.I)]
+            r"user ?name|goka|twitter|handle", (f["label"] or ""), re.I)
+            and not re.match(r"\s*fill in\b", f["label"] or "", re.I)]
+        if len(named) > 1:  # prefer the question, shortest label
+            named.sort(key=lambda f: (
+                0 if "?" in (f["label"] or "") else 1,
+                len(f["label"] or "")))
+            named = named[:1]
         listing = "; ".join("%s [%s%s]" % (
             f["label"] or f["entry"], f["kind"],
             ", required" if f.get("required") else "") for f in fields)
