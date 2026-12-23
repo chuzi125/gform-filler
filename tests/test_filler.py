@@ -121,6 +121,28 @@ def main():
           "secretval" not in gf._redact(
               "Invalid header value b'[{\"value\": \"secretval\"}]'"))
 
+    check("__Secure cookies kept, google.com.ng kept",
+          gf.normalize_cookie(json.dumps([
+              {"name": "__Secure-1PSID", "value": "a", "domain": ".google.com"},
+              {"name": "__Secure-3PSIDTS", "value": "b", "domain": ".google.com.ng"},
+          ])) == "__Secure-1PSID=a; __Secure-3PSIDTS=b")
+    check("duplicate name prefers .google.com over www/docs",
+          gf.normalize_cookie(json.dumps([
+              {"name": "SID", "value": "stale", "domain": "www.google.com"},
+              {"name": "SID", "value": "fresh", "domain": ".google.com"},
+              {"name": "SID", "value": "docs", "domain": ".docs.google.com"},
+          ])) == "SID=fresh")
+    diag = gf.cookie_diagnostic(json.dumps([
+        {"name": "SID", "value": "SECRETVAL", "domain": ".google.com"},
+        {"name": "X", "value": "y", "domain": ".example.com"}]))
+    check("diagnostic names only, no values, flags missing core",
+          "SID" in diag and "SECRETVAL" not in diag
+          and "X(foreign-domain)" in diag
+          and "__Secure-1PSID" in diag)
+    check("diagnostic core-present says IP-bound/rotated",
+          "IP-bound" in gf.cookie_diagnostic("; ".join(
+              "%s=v" % c for c in gf.CORE_COOKIES)))
+
     srv.shutdown()
     failed = [n for n, ok in checks if not ok]
     print("\n%d/%d passed" % (len(checks) - len(failed), len(checks)))

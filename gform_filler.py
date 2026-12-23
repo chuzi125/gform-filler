@@ -67,13 +67,58 @@ def _cookie_pair(name, value):
     return "%s=%s" % (name, value)
 
 
-def normalize_cookie(raw):
-    """Header string or JSON cookie export -> Cookie header value."""
+# Core Google session cookies. __Secure-* names are kept verbatim:
+# the parser never strips underscores/hyphens (verified by tests).
+CORE_COOKIES = ("SID", "HSID", "SSID", "APISID", "SAPISID",
+                "__Secure-1PSID", "__Secure-3PSID")
+_GOOGLE_DOMAIN = re.compile(r"(^|\.)google\.[a-z]{2,}(\.[a-z]{2})?$")
+
+
+def _domain_priority(domain):
+    """Higher wins when an export repeats a name across domains.
+    Sending duplicate names lets Google pick the first (often a
+    stale www/docs copy), so dedupe by name, preferring .google.com."""
+    d = (domain or "").lower().lstrip(".")
+    if d in ("google.com",):
+        return 4
+    if d in ("accounts.google.com", "docs.google.com"):
+        return 3
+    if _GOOGLE_DOMAIN.search(d):
+        return 2
+    return 1  # no domain stated (header string)
+
+
+def parse_cookies(raw):
+    """-> (entries, dropped). entries: [(name, value)] deduped by
+    name. dropped: [(name, reason)] — names only, never values."""
     raw = (raw or "").strip()
+    entries, dropped, seen = {}, [], {}
+
+    def add(name, value, domain=""):
+        name = str(name or "").strip()
+        value = str(value or "").strip()
+        if not name:
+            dropped.append(("(unnamed)", "empty-name")); return
+        if not value:
+            dropped.append((name, "empty-value")); return
+        if any(c in name for c in " \t\r\n;="):
+            dropped.append((name, "bad-name")); return
+        if any(c in value for c in "\r\n;"):
+            dropped.append((name, "bad-value")); return
+        d = str(domain or "").lower()
+        if d and not _GOOGLE_DOMAIN.search(d.lstrip(".")):
+            dropped.append((name, "foreign-domain")); return
+        pri = _domain_priority(d)
+        if name in entries and seen[name] >= pri:
+            dropped.append((name, "duplicate-shadowed")); return
+        if name in entries:
+            dropped.append((name, "duplicate-shadowed"))
+        entries[name] = value
+        seen[name] = pri
+
     if not raw:
-        return ""
+        return [], dropped
     if raw[:1] in "[{":
-        pairs = []
         try:
             data = json.loads(raw)
         except Exception:
@@ -83,41 +128,57 @@ def normalize_cookie(raw):
             data = data["cookies"]
         if isinstance(data, list):
             for item in data:
-                if not isinstance(item, dict):
-                    continue
-                domain = str(item.get("domain") or "").lower()
-                if domain and "google.com" not in domain:
-                    continue  # don't send other sites' cookies
-                pair = _cookie_pair(item.get("name"), item.get("value"))
-                if pair and pair not in pairs:
-                    pairs.append(pair)
-            return "; ".join(pairs)
+                if isinstance(item, dict):
+                    add(item.get("name"), item.get("value"),
+                        item.get("domain") or "")
+            return list(entries.items()), dropped
         if isinstance(data, dict):
             for name, value in data.items():
-                pair = _cookie_pair(name, value)
-                if pair and pair not in pairs:
-                    pairs.append(pair)
-            return "; ".join(pairs)
-        # Unparseable JSON-ish paste: salvage name/value pairs only.
+                add(name, value)
+            return list(entries.items()), dropped
         for name, value in re.findall(
                 r'"name"\s*:\s*"([^"]+)"\s*,\s*"value"\s*:\s*"([^"]*)"',
                 raw):
-            pair = _cookie_pair(name, value)
-            if pair and pair not in pairs:
-                pairs.append(pair)
-        return "; ".join(pairs)
-    # Header string: drop optional "Cookie:" prefix + all newlines.
+            add(name, value)
+        return list(entries.items()), dropped
     raw = re.sub(r"(?i)^cookie\s*:\s*", "", raw)
-    parts = []
     for chunk in re.split(r"[;\r\n]+", raw):
         chunk = chunk.strip()
-        if "=" not in chunk:
-            continue
-        name, value = chunk.split("=", 1)
-        pair = _cookie_pair(name, value)
-        if pair and pair not in parts:
-            parts.append(pair)
-    return "; ".join(parts)
+        if "=" in chunk:
+            name, value = chunk.split("=", 1)
+            add(name, value)
+    return list(entries.items()), dropped
+
+
+def normalize_cookie(raw):
+    """Header string or JSON cookie export -> Cookie header value."""
+    entries, _ = parse_cookies(raw)
+    return "; ".join("%s=%s" % kv for kv in entries)
+
+
+def cookie_diagnostic(raw=None):
+    """Names-only diagnostic for the gated error. Never values."""
+    entries, dropped = parse_cookies(
+        _GOOGLE_COOKIE_RAW if raw is None else raw)
+    names = [n for n, _ in entries]
+    if not names:
+        return "GOOGLE_COOKIE: none parsed (env empty/unparseable)."
+    missing = [c for c in CORE_COOKIES if c not in names]
+    out = "GOOGLE_COOKIE names sent: %s." % ", ".join(sorted(names))
+    if dropped:
+        out += " Dropped: %s." % ", ".join(
+            "%s(%s)" % d for d in dropped)
+    if missing:
+        out += (" Missing core session cookies: %s — export was "
+                "incomplete (export on google.com, all cookies)."
+                % ", ".join(missing))
+    else:
+        out += (" Core session cookies present but Google still "
+                "returned sign-in: session likely IP-bound to the "
+                "exporting browser or rotated after export. "
+                "Re-export fresh and paste immediately; avoid using "
+                "that Chrome profile afterwards.")
+    return out
 
 
 GOOGLE_COOKIE = normalize_cookie(_GOOGLE_COOKIE_RAW)
@@ -227,29 +288,48 @@ def log(rec):
 
 # ------------------------------------------------------------------ fetch
 
+class _MergingCookieProcessor(urllib.request.HTTPCookieProcessor):
+    """Jar cookies (set on redirects) MERGED with GOOGLE_COOKIE.
+    Stock add_cookie_header does neither merge direction: with a
+    manual Cookie header present it leaves jar cookies unsent, and
+    without one the jar alone would replace the auth session after
+    the first redirect sets a cookie."""
+    def http_request(self, request):
+        self.cookiejar.add_cookie_header(request)
+        jar_hdr = request.get_header("Cookie") or ""
+        have = {c.split("=", 1)[0].strip()
+                for c in jar_hdr.split(";") if "=" in c}
+        extra = ["%s=%s" % kv for kv in parse_cookies(
+            _GOOGLE_COOKIE_RAW)[0] if kv[0] not in have]
+        merged = "; ".join([c for c in [jar_hdr] + extra if c])
+        if merged:
+            request.add_unredirected_header("Cookie", merged)
+        return request
+    https_request = http_request
+
+
 def _opener():
     jar = http.cookiejar.CookieJar()
-    return urllib.request.build_opener(
-        urllib.request.HTTPCookieProcessor(jar))
+    return urllib.request.build_opener(_MergingCookieProcessor(jar))
 
 
 def _headers(extra=None):
     h = dict(BROWSER_HEADERS)
-    if GOOGLE_COOKIE:
-        h["Cookie"] = GOOGLE_COOKIE
+    # Cookie header is built by _MergingCookieProcessor per request.
     h.update(extra or {})
     return h
 
 
-GATED_MSG = (
-    "login-gated: Google returned its sign-in page to an anonymous "
-    "fetch on every variant tried (short/long link, usp stripped, "
-    "embedded). This form is public to signed-in Google accounts, "
-    "not to anonymous visitors — owner setting is verified-email / "
-    "limit-1-response / organisation-only. It opens in Chrome "
-    "because Chrome is signed in. Fix: set GOOGLE_COOKIE env on "
-    "the host to a signed-in Google session, or owner turns off "
-    "that setting. Truly anonymous-public forms open fine here.")
+def gated_msg():
+    return (
+        "login-gated: Google returned its sign-in page on every "
+        "variant tried (short/long link, usp stripped, embedded, "
+        "authuser=0). Form is public to signed-in Google accounts, "
+        "not anonymous visitors (verified-email / limit-1-response "
+        "/ organisation-only). " + cookie_diagnostic())
+
+
+GATED_MSG = gated_msg()
 
 def _variants(url):
     """Fetch variants: as pasted, usp stripped, embedded. Deduped."""
@@ -258,7 +338,8 @@ def _variants(url):
     if "/viewform" in p.path:
         base = urllib.parse.urlunparse((p.scheme, p.netloc, p.path,
                                         "", "", ""))
-        out += [base, base + "?embedded=true"]
+        out += [base, base + "?embedded=true",
+                base + "?authuser=0"]
     seen, uniq = set(), []
     for u in out:
         if u not in seen:
@@ -293,7 +374,7 @@ def fetch(url, opener=None):
                 for v in _variants(e.geturl()):
                     if v not in tried:
                         candidates.append(v)
-                last = RuntimeError(GATED_MSG)
+                last = RuntimeError(gated_msg())
                 continue
             if last is not None and "login-gated" in str(last):
                 continue  # variant 404 etc. doesn't undo the gate
@@ -306,7 +387,7 @@ def fetch(url, opener=None):
             for v in _variants(cand):
                 if v not in tried:
                     candidates.append(v)
-            last = RuntimeError(GATED_MSG)
+            last = RuntimeError(gated_msg())
             continue
         return final, html
     raise last or RuntimeError("fetch failed")
@@ -382,7 +463,7 @@ def check_page(final_url, html):
     if "accounts.google.com" in final_url or \
             "sign in - google accounts" in low or \
             any(m in low for m in SIGNIN_MARKERS):
-        return GATED_MSG
+        return gated_msg()
     if "no longer accepting" in low:
         return "form closed (no longer accepting responses)"
     for marker in CAPTCHA:
