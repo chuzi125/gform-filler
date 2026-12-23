@@ -22,7 +22,8 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from gform_filler import fill
+from gform_filler import fill, set_cookie, cookie_diagnostic
+_COOKIE_CHUNKS=[]
 
 PASSWORD = os.environ.get("LANDING_PASSWORD", "")
 SECRET = os.environ.get("SESSION_SECRET") or (
@@ -52,6 +53,11 @@ li{margin:.3rem 0;word-break:break-word}.ok{color:#7e7}.bad{color:#f88}.dup{colo
 <button id="dry">Dry run (send nothing)</button>
 <button id="go">Fill &amp; submit</button>
 <ul id="results"></ul>
+<hr><h2>Google cookie (sign-in forms)</h2>
+<p>Paste in pieces if copy cuts off. Each Add appends. Memory only, cleared on restart.</p>
+<textarea id="cookie" rows="4" placeholder="Paste cookie chunk"></textarea>
+<button id="addcookie">Add chunk</button><button id="clearcookie">Clear cookie</button>
+<div id="cookiestatus"></div>
 <script>
 const $=id=>document.getElementById(id);
 function parseEntries(s){const seen=new Set(),out=[];
@@ -80,6 +86,8 @@ async function run(dry){
  finally{$('dry').disabled=$('go').disabled=false;}
 }
 $('dry').onclick=()=>run(true);$('go').onclick=()=>run(false);
+async function cookieOp(op){const r=await fetch('/api/cookie',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,chunk:$('cookie').value})});const d=await r.json();$('cookiestatus').textContent=d.status||d.error||'';if(op=='add')$('cookie').value='';}
+$('addcookie').onclick=()=>cookieOp('add');$('clearcookie').onclick=()=>cookieOp('clear');
 </script></body></html>"""
 
 LOGIN = """<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -168,7 +176,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(min(length, 65536)) if length else b""
+        body = self.rfile.read(min(length, 262144)) if length else b""
         if path == "/login":
             form = urllib.parse.parse_qs(body.decode(errors="ignore"))
             pw = (form.get("password") or [""])[0]
@@ -181,6 +189,29 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(0.5)  # slow guessing
             return self.send_html(
                 LOGIN.replace("{err}",'<p class="err">Wrong password.</p>'), 401)
+        if path == "/api/cookie":
+            if not self.authed():
+                return self.send_json({"error": "login required"}, 401)
+            try:
+                req = json.loads(body or b"{}")
+            except Exception:
+                return self.send_json({"error": "bad JSON"}, 400)
+            op = req.get("op")
+            if op == "clear":
+                _COOKIE_CHUNKS.clear()
+            elif op == "add":
+                chunk = str(req.get("chunk") or "")
+                if not chunk:
+                    return self.send_json({"error": "empty chunk"}, 400)
+                if sum(len(c) for c in _COOKIE_CHUNKS) + len(chunk) > 200000:
+                    return self.send_json({"error": "cookie too large"}, 400)
+                _COOKIE_CHUNKS.append(chunk)
+            else:
+                return self.send_json({"error": "bad op"}, 400)
+            status = set_cookie("".join(_COOKIE_CHUNKS))
+            return self.send_json({"chunks": len(_COOKIE_CHUNKS),
+                "chars": sum(len(c) for c in _COOKIE_CHUNKS),
+                "status": status})
         if path == "/api/fill":
             if not self.authed():
                 return self.send_json({"error": "login required"}, 401)

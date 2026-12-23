@@ -193,6 +193,13 @@ def cookie_diagnostic(raw=None):
 
 GOOGLE_COOKIE = normalize_cookie(_GOOGLE_COOKIE_RAW)
 
+def set_cookie(raw):
+    """Runtime cookie override (chunked paste via landing). Memory only."""
+    global _GOOGLE_COOKIE_RAW, GOOGLE_COOKIE
+    _GOOGLE_COOKIE_RAW = raw or ""
+    GOOGLE_COOKIE = normalize_cookie(_GOOGLE_COOKIE_RAW)
+    return cookie_diagnostic()
+
 
 def _redact(text):
     """Strip cookie material from error text before it is shown/logged."""
