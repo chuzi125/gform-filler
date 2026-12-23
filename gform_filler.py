@@ -179,7 +179,7 @@ def cookie_diagnostic(raw=None):
         out += " Dropped: %s." % ", ".join(
             "%s(%s)" % d for d in dropped)
     if missing:
-        out += (" Missing core session cookies: %s — export was "
+        out += (" Missing core/LSID/OSID cookies: %s — export was "
                 "incomplete (export on google.com, all cookies)."
                 % ", ".join(missing))
     else:
@@ -341,6 +341,20 @@ def _opener():
 
 def _headers(extra=None):
     h = dict(BROWSER_HEADERS)
+    pairs = dict(parse_cookies(_GOOGLE_COOKIE_RAW)[0])
+    ts = str(int(time.time()))
+    parts = []
+    for name, label in (("SAPISID","SAPISIDHASH"),
+                        ("__Secure-1PAPISID","SAPISID1PHASH"),
+                        ("__Secure-3PAPISID","SAPISID3PHASH")):
+        if pairs.get(name):
+            digest = hashlib.sha1(
+                (ts + " " + pairs[name] + " https://docs.google.com")
+                .encode()).hexdigest()
+            parts.append("%s %s_%s" % (label, ts, digest))
+    if parts:
+        h["Authorization"] = " ".join(parts)
+        h["x-goog-authuser"] = "0"
     # Cookie header is built by _MergingCookieProcessor per request.
     h.update(extra or {})
     return h
@@ -384,6 +398,16 @@ def fetch(url, opener=None):
     cookies Google expects back). Tries link variants before calling
     a form login-gated. Returns (final_url, html)."""
     opener = opener or _opener()
+    if _GOOGLE_COOKIE_RAW.strip():
+        try:  # refresh rotating PSIDTS before it goes stale
+            req = urllib.request.Request(
+                "https://accounts.google.com/RotateCookies",
+                data=b'[0,"-0000000000000000000"]',
+                headers=_headers({"Content-Type": "application/json"}),
+                method="POST")
+            opener.open(req, timeout=TIMEOUT).read()
+        except Exception:
+            pass
     candidates, tried, last = _variants(url), set(), None
     while candidates:
         cand = candidates.pop(0)
