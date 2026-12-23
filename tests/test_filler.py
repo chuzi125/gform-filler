@@ -24,6 +24,7 @@ PAGES = {
       <div class="g-recaptcha"></div></body></html>""",
     "/forms/d/e/CLOSED/viewform":
       "<html><body>This form is no longer accepting responses</body></html>",
+    "/forms/d/e/GATED/viewform": None,
     "/forms/d/e/RADIO/viewform": """<html><body><div>Pick</div>
       <input type="radio" name="entry.111" value="Yes"></body></html>""",
 }
@@ -34,6 +35,10 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/forms/d/e/GATED/viewform":
+            self.send_response(401); self.end_headers()
+            self.wfile.write(b"You must sign in to access this content")
+            return
         body = PAGES.get(self.path)
         if body is None:
             self.send_response(404); self.end_headers(); return
@@ -87,6 +92,12 @@ def main():
         check(name, code == 1 and out == "aborted"
               and len(SUBMITS) == before)
         print("   ", detail)
+
+    code, out, detail = gf.fill(
+        base + "/forms/d/e/GATED/viewform", "Chuzi", dry_run=True)
+    check("401 login-gated clear error, nothing sent",
+          code == 1 and "login-gated" in detail and len(SUBMITS) == 2)
+    print("   ", detail)
 
     code, out, _ = gf.fill(one, "NewVal", label_contains="twitter")
     check("label mismatch abort", code == 1 and out == "aborted")

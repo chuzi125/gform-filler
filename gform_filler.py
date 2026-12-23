@@ -24,6 +24,7 @@ Stdlib only.
 """
 import argparse
 import fcntl
+import http.cookiejar
 import hashlib
 import html as html_lib
 import json
@@ -41,8 +42,22 @@ STATE_DIR = os.environ.get("GFORM_FILLER_STATE", os.path.join(HERE, "state"))
 DEDUP_PATH = os.path.join(STATE_DIR, "submitted.json")
 LOG_PATH = os.path.join(STATE_DIR, "fill_log.jsonl")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 TIMEOUT = 8
+# Optional authenticated Google session, set by the owner in the host
+# env (never in code/logs). Needed only for sign-in-restricted forms
+# (limit-1-response / verified-email / org-only), which answer
+# anonymous fetches with HTTP 401 "You must sign in to access".
+GOOGLE_COOKIE = os.environ.get("GOOGLE_COOKIE", "").strip()
+SIGNIN_MARKERS = ("you must sign in to access",
+                  "sign in to your google account",
+                  "allow google forms access to your necessary cookies")
+BROWSER_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Upgrade-Insecure-Requests": "1",
+}
 
 BLOCKED = ["password", "otp", "pin", "cvv", "card", "bank", "deposit",
            "payment", "pay", "amount", "screenshot", "receipt",
@@ -128,14 +143,38 @@ def log(rec):
 
 # ------------------------------------------------------------------ fetch
 
+def _opener():
+    jar = http.cookiejar.CookieJar()
+    return urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar))
+
+
+def _headers(extra=None):
+    h = dict(BROWSER_HEADERS)
+    if GOOGLE_COOKIE:
+        h["Cookie"] = GOOGLE_COOKIE
+    h.update(extra or {})
+    return h
+
+
 def fetch(url):
+    """GET with cookie jar (forms.gle -> docs.google.com redirects set
+    cookies Google expects back). Returns (final_url, html)."""
     last = None
     for _ in range(2):  # one retry: a single timeout must not cost the form
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        req = urllib.request.Request(url, headers=_headers())
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            with _opener().open(req, timeout=TIMEOUT) as r:
                 return r.geturl(), r.read().decode("utf-8", errors="ignore")
         except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="ignore").lower()
+            if e.code in (401, 403) or any(m in body
+                                           for m in SIGNIN_MARKERS):
+                raise RuntimeError(
+                    "login-gated: form requires Google sign-in "
+                    "(HTTP %s) — anonymous fetch cannot open it. "
+                    "Set GOOGLE_COOKIE env to a signed-in session, "
+                    "or use a form open to anyone." % e.code)
             raise RuntimeError("fetch HTTP %s" % e.code)
         except Exception as e:  # noqa: BLE001
             last = e
@@ -210,8 +249,10 @@ def check_page(final_url, html):
     """Abort reason for the page itself, or None."""
     low = html.lower()
     if "accounts.google.com" in final_url or \
-            "sign in - google accounts" in low:
-        return "login-gated (needs Google sign-in)"
+            "sign in - google accounts" in low or \
+            any(m in low for m in SIGNIN_MARKERS):
+        return ("login-gated: form requires Google sign-in — "
+                "set GOOGLE_COOKIE env or use a form open to anyone")
     if "no longer accepting" in low:
         return "form closed (no longer accepting responses)"
     for marker in CAPTCHA:
@@ -256,11 +297,11 @@ def submit(form_url, entry, value):
              ("fbzx", str(random.randint(10 ** 18, 10 ** 19 - 1))),
              ("submit", "Submit")]
     body = urllib.parse.urlencode(pairs).encode()
-    req = urllib.request.Request(action, data=body, headers={
-        "User-Agent": UA,
-        "Content-Type": "application/x-www-form-urlencoded"})
+    req = urllib.request.Request(action, data=body, headers=_headers({
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Referer": form_url}))
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        with _opener().open(req, timeout=TIMEOUT) as r:
             status, final = r.status, r.geturl()
             text = r.read().decode("utf-8", errors="ignore")
     except urllib.error.HTTPError as e:
