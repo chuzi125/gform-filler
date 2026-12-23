@@ -118,6 +118,16 @@ def parse_cookies(raw):
 
     if not raw:
         return [], dropped
+    # Netscape cookies.txt (Get cookies.txt LOCALLY): tab fields
+    # domain, flag, path, secure, expiry, name, value
+    netscape = [ln for ln in raw.splitlines()
+                if ln.count("\t") >= 6 and not ln.startswith("#")]
+    if netscape:
+        for ln in netscape:
+            f = ln.split("\t")
+            if len(f) >= 7:
+                add(f[5], f[6], f[0])
+        return list(entries.items()), dropped
     if raw[:1] in "[{":
         try:
             data = json.loads(raw)
@@ -136,10 +146,13 @@ def parse_cookies(raw):
             for name, value in data.items():
                 add(name, value)
             return list(entries.items()), dropped
-        for name, value in re.findall(
-                r'"name"\s*:\s*"([^"]+)"\s*,\s*"value"\s*:\s*"([^"]*)"',
-                raw):
-            add(name, value)
+        for obj in re.findall(r"\{[^{}]*\}", raw):
+            nm = re.search(r'"name"\s*:\s*"([^"]+)"', obj)
+            vl = re.search(r'"value"\s*:\s*"([^"]*)"', obj)
+            dm = re.search(r'"domain"\s*:\s*"([^"]*)"', obj)
+            if nm and vl:
+                add(nm.group(1), vl.group(1),
+                    dm.group(1) if dm else "")
         return list(entries.items()), dropped
     raw = re.sub(r"(?i)^cookie\s*:\s*", "", raw)
     for chunk in re.split(r"[;\r\n]+", raw):
