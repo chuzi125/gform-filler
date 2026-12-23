@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Local dummy-form tests. Never touches a live form."""
+import json
+import os
+import sys
+import tempfile
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ["GFORM_FILLER_STATE"] = tempfile.mkdtemp(prefix="gform-test-")
+import gform_filler as gf  # noqa: E402
+
+SUBMITS = []
+PAGES = {
+    "/forms/d/e/ONE/viewform": """<html><body><div>GOKA Username *</div>
+      <input type="text" name="entry.111" aria-required="true"></body></html>""",
+    "/forms/d/e/MULTI/viewform": """<html><body><div>Username</div>
+      <input type="text" name="entry.111"><div>Twitter</div>
+      <input type="text" name="entry.222"></body></html>""",
+    "/forms/d/e/CAPTCHA/viewform": """<html><body><div>Username</div>
+      <input type="text" name="entry.111">
+      <div class="g-recaptcha"></div></body></html>""",
+    "/forms/d/e/CLOSED/viewform":
+      "<html><body>This form is no longer accepting responses</body></html>",
+    "/forms/d/e/RADIO/viewform": """<html><body><div>Pick</div>
+      <input type="radio" name="entry.111" value="Yes"></body></html>""",
+}
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        body = PAGES.get(self.path)
+        if body is None:
+            self.send_response(404); self.end_headers(); return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html"); self.end_headers()
+        self.wfile.write(body.encode())
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        SUBMITS.append((self.path, urllib.parse.parse_qs(
+            self.rfile.read(n).decode())))
+        self.send_response(200); self.end_headers()
+        self.wfile.write(b"Your response has been recorded.")
+
+
+def main():
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % srv.server_address[1]
+    one = base + "/forms/d/e/ONE/viewform"
+    checks = []
+
+    def check(name, cond):
+        checks.append((name, bool(cond)))
+        print(("PASS" if cond else "FAIL"), name)
+
+    code, out, _ = gf.fill(one, "Chuzi", dry_run=True)
+    check("dry-run ok, nothing sent", code == 0 and not SUBMITS)
+
+    code, out, detail = gf.fill(one, "Chuzi")
+    check("one-field submit confirmed", code == 0 and out == "submitted")
+    check("exactly one POST, right entry+value",
+          len(SUBMITS) == 1
+          and SUBMITS[0][0].endswith("/formResponse")
+          and SUBMITS[0][1].get("entry.111") == ["Chuzi"])
+
+    code, out, _ = gf.fill(one, "Chuzi")
+    check("dedup blocks second submit", code == 2 and len(SUBMITS) == 1)
+
+    code, out, _ = gf.fill(one, "Sl1cedbread")
+    check("different value = separate entry",
+          code == 0 and len(SUBMITS) == 2)
+
+    for name, path in [("multi-field abort", "MULTI"),
+                       ("captcha abort", "CAPTCHA"),
+                       ("closed abort", "CLOSED"),
+                       ("radio abort", "RADIO")]:
+        before = len(SUBMITS)
+        code, out, detail = gf.fill(
+            base + "/forms/d/e/%s/viewform" % path, "Chuzi")
+        check(name, code == 1 and out == "aborted"
+              and len(SUBMITS) == before)
+        print("   ", detail)
+
+    code, out, _ = gf.fill(one, "NewVal", label_contains="twitter")
+    check("label mismatch abort", code == 1 and out == "aborted")
+
+    srv.shutdown()
+    failed = [n for n, ok in checks if not ok]
+    print("\n%d/%d passed" % (len(checks) - len(failed), len(checks)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""One-entry, one-field Google Form filler. Fast: 1 GET + 1 POST, no browser.
+
+Fill exactly one text field with exactly one value and submit. Anything
+else is a hard abort, never a guess:
+
+- not a Google Form / login-gated / closed / captcha  -> abort
+- zero fields, or more than one fillable field        -> abort
+- the single field is radio/checkbox/select/file      -> abort
+- field label looks like password/otp/card/bank/pay   -> abort
+- same form + same value already submitted            -> dedup, no resubmit
+
+Dedup state: state/submitted.json keyed by sha256(form_id + value).
+An in-progress/unknown-outcome record also blocks (never double-submit);
+clear it explicitly with --reset-dedup only after checking by hand.
+
+Usage:
+  gform_filler.py <form_url> <value> [--dry-run]
+  gform_filler.py <form_url> <value> --label-contains username
+  gform_filler.py --reset-dedup <form_url> <value>
+
+Exit: 0 submitted/dry-run ok, 1 aborted/failed, 2 dedup (already done).
+Stdlib only.
+"""
+import argparse
+import fcntl
+import hashlib
+import html as html_lib
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE_DIR = os.environ.get("GFORM_FILLER_STATE", os.path.join(HERE, "state"))
+DEDUP_PATH = os.path.join(STATE_DIR, "submitted.json")
+LOG_PATH = os.path.join(STATE_DIR, "fill_log.jsonl")
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+TIMEOUT = 8
+
+BLOCKED = ["password", "otp", "pin", "cvv", "card", "bank", "deposit",
+           "payment", "pay", "amount", "screenshot", "receipt",
+           "transaction", "proof"]
+CAPTCHA = ["recaptcha", "hcaptcha", "cf-turnstile", "turnstile",
+           "unusual traffic", "are you a robot", "verify you are human"]
+
+
+# ------------------------------------------------------------------ dedup
+
+def form_key(url):
+    m = re.search(r"/forms/d/(?:e/)?([\w-]+)", url or "")
+    if m:
+        return "gform:" + m.group(1)
+    return (url or "").split("?")[0].rstrip("/")
+
+
+def dedup_key(url, value):
+    return hashlib.sha256(
+        (form_key(url) + "\x00" + value).encode()).hexdigest()
+
+
+class Dedup:
+    """File-locked dedup store; claim() is atomic across processes."""
+
+    def __init__(self, path=DEDUP_PATH):
+        self.path = path
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    def _load(self):
+        try:
+            return json.load(open(self.path))
+        except Exception:
+            return {}
+
+    def _save(self, data):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, self.path)
+
+    def claim(self, key, url):
+        """True if we own the submit; False if already done/in-flight."""
+        lock_path = self.path + ".lock"
+        with open(lock_path, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self._load()
+            if key in data:
+                return False
+            data[key] = {"status": "in_progress", "ts": int(time.time()),
+                         "form": form_key(url)}
+            self._save(data)
+            return True
+
+    def finish(self, key, status, detail):
+        lock_path = self.path + ".lock"
+        with open(lock_path, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self._load()
+            if status == "aborted_pre_submit":
+                data.pop(key, None)  # nothing sent; retry allowed
+            else:
+                data[key] = {"status": status, "ts": int(time.time()),
+                             "detail": detail}
+            self._save(data)
+
+    def reset(self, key):
+        lock_path = self.path + ".lock"
+        with open(lock_path, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self._load()
+            existed = data.pop(key, None) is not None
+            self._save(data)
+            return existed
+
+
+def log(rec):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    rec["ts"] = int(time.time())
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+# ------------------------------------------------------------------ fetch
+
+def fetch(url):
+    last = None
+    for _ in range(2):  # one retry: a single timeout must not cost the form
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                return r.geturl(), r.read().decode("utf-8", errors="ignore")
+        except urllib.error.HTTPError as e:
+            raise RuntimeError("fetch HTTP %s" % e.code)
+        except Exception as e:  # noqa: BLE001
+            last = e
+    raise RuntimeError("fetch failed: %s" % last)
+
+
+# ------------------------------------------------------------------ parse
+
+def _attrs(tag):
+    return {m.group(1).lower(): m.group(2)
+            for m in re.finditer(r'([\w-]+)\s*=\s*"([^"]*)"', tag)}
+
+
+def _label_before(html, pos):
+    window = html[max(0, pos - 2500):pos]
+    window = re.sub(r"<script.*?</script>", " ", window, flags=re.S | re.I)
+    window = re.sub(r"<style.*?</style>", " ", window, flags=re.S | re.I)
+    window = re.sub(r"<[^>]+>", "\n", window)
+    lines = [ln.strip() for ln in html_lib.unescape(window).split("\n")]
+    for line in reversed([ln for ln in lines if ln]):
+        if 1 < len(line) <= 120 and line not in ("*", "Required") \
+                and not line.startswith("http"):
+            return line
+    return ""
+
+
+def parse_fields(html):
+    """All fillable entry.N fields: [{entry, label, kind}]."""
+    fields, order = {}, []
+
+    def ensure(entry):
+        if entry not in fields:
+            fields[entry] = {"entry": entry, "label": "", "kind": "text"}
+            order.append(entry)
+        return fields[entry]
+
+    for m in re.finditer(r"<(input|textarea)\b[^>]*>", html, flags=re.I):
+        attrs = _attrs(m.group(0))
+        em = re.match(r"entry\.(\d+)$", attrs.get("name", ""))
+        if not em:
+            continue
+        itype = attrs.get("type", "text").lower()
+        if itype in ("hidden", "submit", "button"):
+            continue
+        f = ensure(em.group(1))
+        f["kind"] = itype if itype in ("radio", "checkbox", "file",
+                                       "password") else "text"
+        if not f["label"]:
+            f["label"] = (attrs.get("aria-label", "")
+                          or _label_before(html, m.start()))
+
+    for m in re.finditer(r"<select\b[^>]*>", html, flags=re.I):
+        attrs = _attrs(m.group(0))
+        em = re.match(r"entry\.(\d+)$", attrs.get("name", ""))
+        if em:
+            f = ensure(em.group(1))
+            f["kind"] = "select"
+            if not f["label"]:
+                f["label"] = _label_before(html, m.start())
+
+    if not fields:
+        # Modern viewform pages may carry fields only in load data:
+        # ...,"Question title",...,[[entryId,...]] — best effort.
+        for m in re.finditer(r'"([^"]{2,120})",[^]]*?\[\[(\d{6,}),', html):
+            f = ensure(m.group(2))
+            if not f["label"]:
+                f["label"] = html_lib.unescape(m.group(1))
+    return [fields[e] for e in order]
+
+
+def check_page(final_url, html):
+    """Abort reason for the page itself, or None."""
+    low = html.lower()
+    if "accounts.google.com" in final_url or \
+            "sign in - google accounts" in low:
+        return "login-gated (needs Google sign-in)"
+    if "no longer accepting" in low:
+        return "form closed (no longer accepting responses)"
+    for marker in CAPTCHA:
+        if marker in low:
+            return "captcha/bot-check present (%s)" % marker
+    return None
+
+
+def pick_field(fields, label_contains=None):
+    """The single field, or abort reason. One entry, one field — strict."""
+    if not fields:
+        return None, "no fillable field found"
+    if len(fields) > 1:
+        return None, ("multi-field form (%d fields: %s) — abort, "
+                      "this filler is one-field only"
+                      % (len(fields),
+                         ", ".join(f["label"] or f["entry"] for f in fields)))
+    f = fields[0]
+    if f["kind"] != "text":
+        return None, "single field is %s, not text — abort" % f["kind"]
+    label = (f["label"] or "").lower()
+    for b in BLOCKED:
+        if re.search(r"\b" + re.escape(b) + r"\b", label):
+            return None, "blocked field label: %s" % f["label"]
+    if label_contains and label_contains.lower() not in label:
+        return None, ("field label %r does not contain %r — abort"
+                      % (f["label"], label_contains))
+    return f, None
+
+
+# ----------------------------------------------------------------- submit
+
+def submit(form_url, entry, value):
+    if "/viewform" in form_url:
+        action = form_url.split("/viewform")[0] + "/formResponse"
+    elif "/formResponse" in form_url:
+        action = form_url.split("?")[0]
+    else:
+        action = form_url.rstrip("/") + "/formResponse"
+    pairs = [("entry.%s" % entry, value), ("fvv", "1"),
+             ("draftResponse", "[]"), ("pageHistory", "0"),
+             ("fbzx", str(random.randint(10 ** 18, 10 ** 19 - 1))),
+             ("submit", "Submit")]
+    body = urllib.parse.urlencode(pairs).encode()
+    req = urllib.request.Request(action, data=body, headers={
+        "User-Agent": UA,
+        "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            status, final = r.status, r.geturl()
+            text = r.read().decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as e:
+        return False, "submit HTTP %s" % e.code, False
+    except Exception as e:  # noqa: BLE001
+        # Outcome unknown: the entry may have landed. Caller must keep
+        # the dedup record so we never submit it twice.
+        return False, "submit outcome unknown: %s" % e, True
+    low = text.lower()
+    if "accounts.google.com" in final:
+        return False, "submit hit Google sign-in", False
+    if status == 200 and any(s in low for s in
+                             ("recorded", "thank", "submitted",
+                              "response has been")):
+        return True, "submitted, confirmation seen (HTTP 200)", False
+    if status == 200:
+        return False, "HTTP 200 but no confirmation seen", True
+    return False, "submit HTTP %s" % status, False
+
+
+# -------------------------------------------------------------------- run
+
+def fill(url, value, dry_run=False, label_contains=None, dedup=None):
+    """Returns (exit_code, outcome, detail). Value never logged."""
+    if not value or not value.strip():
+        return 1, "aborted", "empty value"
+    dedup = dedup or Dedup()
+    key = dedup_key(url, value)
+    claimed = False
+    if not dry_run:
+        if not dedup.claim(key, url):
+            log({"form": form_key(url), "outcome": "dedup"})
+            return 2, "dedup", "same form + value already submitted"
+        claimed = True
+    try:
+        final_url, html = fetch(url)
+    except Exception as e:  # noqa: BLE001
+        if claimed:
+            dedup.finish(key, "aborted_pre_submit", str(e))
+        log({"form": form_key(url), "outcome": "failed", "detail": str(e)})
+        return 1, "failed", str(e)
+
+    abort = check_page(final_url, html)
+    field = None
+    if not abort:
+        field, abort = pick_field(parse_fields(html), label_contains)
+    if abort:
+        if claimed:
+            dedup.finish(key, "aborted_pre_submit", abort)
+        log({"form": form_key(url), "outcome": "aborted", "detail": abort})
+        return 1, "aborted", abort
+
+    if dry_run:
+        detail = "would submit 1 field (%s) = entry.%s" % (
+            field["label"] or "unlabelled", field["entry"])
+        log({"form": form_key(url), "outcome": "dry_run", "detail": detail})
+        return 0, "dry_run", detail
+
+    ok, detail, unknown = submit(final_url, field["entry"], value)
+    dedup.finish(key, "submitted" if ok else
+                 ("unknown" if unknown else "aborted_pre_submit"), detail)
+    log({"form": form_key(url), "outcome": "submitted" if ok else "failed",
+         "field": field["label"], "detail": detail})
+    return (0, "submitted", detail) if ok else (1, "failed", detail)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("url")
+    p.add_argument("value")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--label-contains", default=None,
+                   help="abort unless the field label contains this")
+    p.add_argument("--reset-dedup", action="store_true",
+                   help="clear dedup for this form+value and exit")
+    a = p.parse_args(argv)
+    if a.reset_dedup:
+        existed = Dedup().reset(dedup_key(a.url, a.value))
+        print("dedup reset" if existed else "no dedup record")
+        return 0
+    code, outcome, detail = fill(a.url, a.value, dry_run=a.dry_run,
+                                 label_contains=a.label_contains)
+    print("%s: %s" % (outcome, detail))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
