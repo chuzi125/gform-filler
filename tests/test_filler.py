@@ -80,10 +80,12 @@ def main():
 
     code, out, _ = gf.fill(one, "Sl1cedbread")
     check("different value = separate entry",
-          code == 0 and len(SUBMITS) == 2)
+          code == 0 and len(SUBMITS) == 3)
 
-    for name, path in [("multi-field abort", "MULTI"),
-                       ("captcha abort", "CAPTCHA"),
+    code, out, detail = gf.fill(base + "/forms/d/e/MULTI/viewform", "Chuzi")
+    check("multi-field picks username, submits once",
+          code == 0 and out == "submitted")
+    for name, path in [("captcha abort", "CAPTCHA"),
                        ("closed abort", "CLOSED"),
                        ("radio abort", "RADIO")]:
         before = len(SUBMITS)
@@ -96,7 +98,7 @@ def main():
     code, out, detail = gf.fill(
         base + "/forms/d/e/GATED/viewform", "Chuzi", dry_run=True)
     check("401 login-gated clear error, nothing sent",
-          code == 1 and "login-gated" in detail and len(SUBMITS) == 2)
+          code == 1 and "login-gated" in detail and len(SUBMITS) == 3)
     print("   ", detail)
 
     code, out, _ = gf.fill(one, "NewVal", label_contains="twitter")
