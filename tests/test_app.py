@@ -13,11 +13,15 @@ import app  # noqa: E402
 from http.server import ThreadingHTTPServer  # noqa: E402
 
 calls = []
-def fake_fill_multi(url, value, twitter=None, screenshot=None,
-                    template=None, dry_run=False, **kw):
-    calls.append((url, value, dry_run, twitter, screenshot, template))
-    return 0, "dry_run" if dry_run else "submitted", "mocked"
-app.fill_multi = fake_fill_multi
+def fake_fill_loop(url, loop_fields, dry_run=False, **kw):
+    calls.append((url, loop_fields, dry_run))
+    from gform_filler import expand_loop
+    its, abort = expand_loop([dict(f) for f in loop_fields])
+    if abort:
+        return [(1, "aborted", abort)]
+    return [(0, "dry_run" if dry_run else "submitted",
+             "loop %d/%d mocked" % (i + 1, len(its))) for i in range(len(its))]
+app.fill_loop = fake_fill_loop
 app.inspect_form = lambda url: ([{"index": 0, "entry": "111",
     "label": "GOKA Username", "kind": "text", "semantic": "username",
     "required": True}, {"index": 1, "entry": "222",
@@ -66,9 +70,12 @@ code, body, hdrs = req("/login", b"password=test-pw", raw=True)
 cookie = hdrs.get("Set-Cookie", "").split(";")[0]
 check("login", code == 200 and cookie.startswith("gform_session="))
 code, body, _ = req("/", cookie=cookie)
-check("landing builder+twitter+screenshot", code == 200 and
-      "Builder template" in body and "Twitter/X links" in body and
-      "Screenshot for entry 1" in body and "number-matching" in body)
+check("landing loop builder", code == 200 and
+      "Template (loop)" in body and "+ Add text field" in body and
+      "+ Add image field (one for all)" in body and
+      "Number-matching" in body)
+check("REGRESSION no literal newline in JS string",
+      "join('\\n')" in body)
 
 code, body, _ = req("/api/fill", json.dumps({
     "url": "https://docs.google.com/forms/d/e/abc/viewform",
@@ -77,9 +84,9 @@ code, body, _ = req("/api/fill", json.dumps({
 d = json.loads(body)
 check("dry-run per-entry", code == 200 and len(d["results"]) == 2
       and all(r["outcome"] == "dry_run" for r in d["results"]))
-check("dry-run only, deduped", [c[:3] for c in calls] == [
-    ("https://docs.google.com/forms/d/e/abc/viewform", "Chuzi", True),
-    ("https://docs.google.com/forms/d/e/abc/viewform", "Sl1cedbread", True)])
+check("legacy entries -> one loop text field", len(calls) == 1 and
+      calls[0][1][0]["values"] == ["Chuzi", "Sl1cedbread"]
+      and calls[0][2] is True)
 
 # inspect endpoint
 code, body, _ = req("/api/inspect", json.dumps(
@@ -89,47 +96,32 @@ d = json.loads(body)
 check("inspect fields order/semantic", code == 200 and
       [f["semantic"] for f in d["fields"]] == ["username", "twitter_link"])
 
-# twitter pairing + template passthrough
-calls.clear()
-tmpl = [{"entry": "111", "source": "primary"},
-        {"entry": "222", "source": "twitter"}]
-code, body, _ = req("/api/fill", json.dumps({
-    "url": "https://docs.google.com/forms/d/e/abc/viewform",
-    "entries": "Chuzi, Sl1cedbread",
-    "twitter_links": "https://x.com/a, https://x.com/b",
-    "template": tmpl, "dry_run": True}).encode(), cookie=cookie)
-check("twitter paired by order", code == 200 and
-      [c[3] for c in calls] == ["https://x.com/a", "https://x.com/b"] and
-      all(c[5] == tmpl for c in calls))
-code, body, _ = req("/api/fill", json.dumps({
-    "url": "https://docs.google.com/forms/d/e/abc/viewform",
-    "entries": "Chuzi, Sl1cedbread",
-    "twitter_links": "https://x.com/a", "dry_run": True}).encode(),
-    cookie=cookie)
-check("twitter count mismatch 400", code == 400)
-code, body, _ = req("/api/fill", json.dumps({
-    "url": "https://docs.google.com/forms/d/e/abc/viewform",
-    "entries": "Chuzi, Sl1cedbread",
-    "twitter_links": "https://evil.com/a, https://x.com/b",
-    "dry_run": True}).encode(), cookie=cookie)
-check("twitter invalid 400", code == 400)
-
-# screenshot pairing validation
+# loop payload: 1 link x 2 usernames
 calls.clear()
 code, body, _ = req("/api/fill", json.dumps({
     "url": "https://docs.google.com/forms/d/e/abc/viewform",
-    "entries": "Chuzi, Sl1cedbread",
-    "screenshots": [{"name": "a.png", "type": "image/png", "size": 10},
-                    {"name": "b.png", "type": "image/png", "size": 10}],
+    "loop_fields": [
+        {"kind": "text", "entry": "111", "values": ["Chuzi", "Sl1cedbread"]},
+        {"kind": "text", "entry": "222", "values": ["https://x.com/one"]}],
     "dry_run": True}).encode(), cookie=cookie)
-check("screenshots paired by order", code == 200 and
-      [c[4]["name"] for c in calls] == ["a.png", "b.png"])
+d = json.loads(body)
+check("loop 1 link x 2 usernames = 2 results", code == 200
+      and len(d["results"]) == 2)
 code, body, _ = req("/api/fill", json.dumps({
     "url": "https://docs.google.com/forms/d/e/abc/viewform",
-    "entries": "Chuzi, Sl1cedbread",
-    "screenshots": [{"name": "a.png", "type": "image/png", "size": 10}],
+    "loop_fields": [{"kind": "text", "entry": "111",
+                     "values": ["a", "b", "c"]}],
     "dry_run": True}).encode(), cookie=cookie)
-check("screenshot count mismatch 400", code == 400)
+check("loop >2 cap 400", code == 400 and "cap is 2" in body)
+code, body, _ = req("/api/fill", json.dumps({
+    "url": "https://docs.google.com/forms/d/e/abc/viewform",
+    "loop_fields": [
+        {"kind": "text", "entry": "111", "values": ["Chuzi", "Sl1cedbread"]},
+        {"kind": "image", "entry": "444",
+         "image": {"name": "shared.png", "type": "image/png", "size": 10}}],
+    "dry_run": True}).encode(), cookie=cookie)
+check("shared image loop accepted", code == 200
+      and len(json.loads(body)["results"]) == 2)
 
 srv.shutdown()
 print("FAILURES:", fails or "none")

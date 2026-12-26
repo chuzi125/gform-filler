@@ -136,3 +136,20 @@ Tunnel lives while the local server + tunnel process run.
   form + primary value. Blocked labels (password/otp/card/bank/etc.)
   still abort; screenshot/proof labels are allowed only when screenshot
   source is explicitly mapped.
+
+## Loop architecture (26 Dec 2026, replaces paired batches)
+
+Template is a loop. Start with one text field; **+ Add text field** adds
+another batch field, **+ Add image field** adds the single shared image
+(outside the loop, one image for all entries). Each text field holds a
+comma-separated batch. Iterations = longest batch; shorter batches cycle:
+1 link + 2 usernames submits twice reusing the link, 2 links + 1 username
+submits twice reusing the username. Dry-run previews every iteration's
+exact mapping in form order. Loop cap stays 2 submissions
+(Chuzi + Sl1cedbread): batches implying >2 abort, nothing sent.
+Inspect/semantics/order mapping unchanged; one-field forms still work
+without inspect. Image submit still honest-aborts (Google Drive picker).
+
+Regression fixed same day: (1) literal newline inside a JS string broke
+every landing button; (2) FB_PUBLIC_LOAD_DATA_ field fallback had been
+dropped, so modern JS-rendered Google Forms parsed as zero fields.

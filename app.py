@@ -22,7 +22,8 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from gform_filler import (fill, fill_multi, inspect_form, validate_twitter,
+from gform_filler import (fill, fill_multi, fill_loop, expand_loop,
+                         inspect_form, validate_twitter,
                          set_cookie, cookie_diagnostic, set_proxy)
 _COOKIE_CHUNKS=[]
 
@@ -42,42 +43,35 @@ label{display:block;margin:1rem 0 .3rem;font-weight:600}
 input,textarea,select{width:100%;box-sizing:border-box;padding:.7rem;border-radius:8px;border:1px solid #444;background:#1c1c1c;color:#eee;font-size:1rem}
 button{padding:.8rem 1.2rem;border:0;border-radius:8px;font-size:1rem;font-weight:700;cursor:pointer;margin:1rem .5rem 0 0}
 #dry{background:#333;color:#eee}#go{background:#2e7d32;color:#fff}#inspect{background:#1565c0;color:#fff}
-button:disabled{opacity:.5}#preview,#mapping{color:#9c9;font-size:.9rem;margin-top:.4rem;word-break:break-word;white-space:pre-wrap}
+button:disabled{opacity:.5}#preview{color:#9c9;font-size:.9rem;margin-top:.4rem;word-break:break-word;white-space:pre-wrap}
 li{margin:.3rem 0;word-break:break-word}.ok{color:#7e7}.bad{color:#f88}.dup{color:#fc6}
-.row{display:grid;grid-template-columns:2fr 1fr 1fr auto;gap:.4rem;margin:.4rem 0}
+.tfield{border:1px solid #444;border-radius:8px;padding:.6rem;margin:.6rem 0}
 small{color:#aaa}
 </style></head><body><h1>Form Filler</h1>
-<p>Inspect the form first: fields are counted in order with type + meaning.
-Then build a template: map each form field to a value source. Nothing is guessed.</p>
+<p>Loop builder: each text field holds a comma-separated batch. The loop
+repeats for the longest batch; shorter batches cycle (1 link x 2 usernames,
+or 2 links x 1 username). One shared image field sits outside the loop.
+Inspect first to map fields in order; a one-field form works without inspect.</p>
 <label>Google Form link</label>
 <input id="url" type="url" placeholder="https://docs.google.com/forms/d/e/.../viewform" autocomplete="off">
 <button id="inspect">Inspect form</button>
 <div id="fields"></div>
-<h2>Builder template</h2>
-<p><small>One row per field you want filled, in form order. Sources: primary entry,
-twitter link (paired by order), screenshot (paired by order), fixed text, skip.
-Add rows as needed; duplicate/required-unmapped aborts before sending.</small></p>
-<div id="rows"></div>
-<button id="addrow">+ Add template field</button>
-<div id="mapping"></div>
-<label>Entries (comma = new entry, max 2)</label>
-<textarea id="entries" rows="2" placeholder="Chuzi, Sl1cedbread"></textarea>
+<h2>Template (loop)</h2>
+<div id="tfields"></div>
+<button id="addtext">+ Add text field</button>
+<button id="addimage">+ Add image field (one for all)</button>
 <div id="preview"></div>
-<label>Twitter/X links (comma-separated, paired by order with entries)</label>
-<textarea id="twitter" rows="2" placeholder="https://x.com/a, https://x.com/b"></textarea>
-<label>Screenshot for entry 1</label><input id="shot1" type="file" accept="image/*">
-<label>Screenshot for entry 2</label><input id="shot2" type="file" accept="image/*">
-<p><small>Screenshot/file-upload forms: Google forces respondent sign-in, files go to
-form owner's Drive, upload runs in Google's signed-in picker. This site cannot fake
-that POST; it will show the mapping and abort clearly instead of partial submit.</small></p>
+<p><small>Screenshot/file-upload: Google forces respondent sign-in, upload runs
+in Google's signed-in Drive picker. This site shows the mapping and aborts
+clearly instead of faking a submit.</small></p>
 <button id="dry">Dry run (send nothing)</button>
-<button id="go">Fill &amp; submit</button>
+<button id="go">Fill &amp; submit loop</button>
 <ul id="results"></ul>
-<hr><h2>Link Google account (sign-in / screenshot forms)</h2>
+<hr><h2>Link Google account (sign-in forms)</h2>
 <p><small>1. Sign into Google in your own browser (never type password/OTP here).
-2. If Google shows a number-matching prompt, tap the same number on your phone.
-3. Export cookies for google.com with a cookie-editor extension.
-4. Paste below in pieces if copy cuts off; each Add appends. Memory only, cleared on restart.</small></p>
+2. Number-matching prompt: tap same number on your phone.
+3. Export google.com cookies via cookie-editor extension.
+4. Paste below in pieces; Add appends. Memory only, cleared on restart.</small></p>
 <textarea id="cookie" rows="4" placeholder="Paste cookie chunk"></textarea>
 <button id="addcookie">Add chunk</button><button id="clearcookie">Clear cookie</button>
 <div id="cookiestatus"></div>
@@ -86,78 +80,84 @@ that POST; it will show the mapping and abort clearly instead of partial submit.
 <button id="setproxy">Set proxy</button><div id="proxystatus"></div>
 <script>
 const $=id=>document.getElementById(id);let FIELDS=[];
-function parseEntries(s){const seen=new Set(),out=[];
- for(const p of s.split(',')){const v=p.trim();
-  if(v&&!seen.has(v)){seen.add(v);out.push(v);}}return out;}
-function preview(){const e=parseEntries($('entries').value);
- $('preview').textContent=e.length?e.length+' entr'+(e.length==1?'y':'ies')+': '+e.join(' | '):'';showMapping();}
-$('entries').addEventListener('input',preview);
-$('twitter').addEventListener('input',showMapping);
-function defaultSource(f){return f.semantic=='screenshot'?'screenshot':
- (f.semantic=='twitter_link'||f.semantic=='twitter_handle')?'twitter':
- f.kind=='text'?'primary':'skip';}
-function addRow(f){const d=document.createElement('div');d.className='row';
- const sel=document.createElement('select');sel.className='fsel';
+function parseBatch(s){return s.split(',').map(v=>v.trim()).filter(Boolean);}
+function fieldOptions(sel,prefer){sel.innerHTML='';
+ if(!FIELDS.length){const o=document.createElement('option');o.value='';
+  o.textContent='(inspect to map; one-field form auto)';sel.appendChild(o);return;}
  FIELDS.forEach(x=>{const o=document.createElement('option');o.value=x.entry;
   o.textContent='#'+(x.index+1)+' '+x.label+' ['+x.kind+'/'+x.semantic+(x.required?', required':'')+']';
   sel.appendChild(o);});
- if(f)sel.value=f.entry;
- const src=document.createElement('select');src.className='ssrc';
- ['primary','twitter','screenshot','fixed','skip'].forEach(v=>{
-  const o=document.createElement('option');o.value=v;o.textContent=v;src.appendChild(o);});
- src.value=f?defaultSource(f):'primary';
- const fx=document.createElement('input');fx.className='ffixed';fx.placeholder='fixed text';
- const del=document.createElement('button');del.textContent='x';
- del.onclick=()=>{d.remove();showMapping();};
- [sel,src,fx].forEach(el=>el.addEventListener('change',showMapping));
- d.append(sel,src,fx,del);$('rows').appendChild(d);showMapping();}
-$('addrow').onclick=()=>addRow(null);
-function template(){return [...document.querySelectorAll('#rows .row')].map(d=>({
- entry:d.querySelector('.fsel').value,source:d.querySelector('.ssrc').value,
- fixed:d.querySelector('.ffixed').value}));}
-function showMapping(){const e=parseEntries($('entries').value),t=parseEntries($('twitter').value);
- const lines=template().filter(r=>r.source!='skip').map(r=>{
-  const f=FIELDS.find(x=>String(x.entry)==String(r.entry));
-  const val=r.source=='primary'?(e[0]||'?'):r.source=='twitter'?(t[0]||'?'):
-   r.source=='screenshot'?'screenshot file':r.fixed;
-  return '#'+((f?f.index:0)+1)+' '+(f?f.label:r.entry)+' <- '+r.source+': '+val;});
- $('mapping').textContent=lines.length?'Mapping (entry 1 preview):\n'+lines.join('\n'):'';}
+ if(prefer)sel.value=prefer;}
+function addText(prefill){const d=document.createElement('div');d.className='tfield';d.dataset.kind='text';
+ const sel=document.createElement('select');sel.className='fsel';fieldOptions(sel,prefill);
+ const ta=document.createElement('textarea');ta.className='vals';ta.rows=2;
+ ta.placeholder='values, comma-separated (e.g. Chuzi, Sl1cedbread)';
+ const del=document.createElement('button');del.textContent='Remove field';
+ del.onclick=()=>{d.remove();preview();};
+ [sel,ta].forEach(el=>el.addEventListener('input',preview));
+ d.append(sel,ta,del);$('tfields').appendChild(d);preview();}
+function addImage(){if(document.querySelector('.tfield[data-kind="image"]')){alert('One shared image only');return;}
+ const d=document.createElement('div');d.className='tfield';d.dataset.kind='image';
+ const sel=document.createElement('select');sel.className='fsel';
+ const shot=FIELDS.find(f=>f.semantic=='screenshot');
+ fieldOptions(sel,shot?shot.entry:null);
+ const inp=document.createElement('input');inp.type='file';inp.accept='image/*';inp.className='img';
+ const note=document.createElement('small');note.textContent=' One image for all loop entries.';
+ const del=document.createElement('button');del.textContent='Remove field';
+ del.onclick=()=>{d.remove();preview();};
+ [sel,inp].forEach(el=>el.addEventListener('input',preview));
+ d.append(sel,inp,note,del);$('tfields').appendChild(d);preview();}
+function loopFields(){return [...document.querySelectorAll('#tfields .tfield')].map(d=>{
+ const entry=d.querySelector('.fsel').value||null;
+ if(d.dataset.kind=='image'){const f=d.querySelector('.img').files[0];
+  return {kind:'image',entry:entry,image:f?{name:f.name,type:f.type,size:f.size}:null};}
+ return {kind:'text',entry:entry,values:parseBatch(d.querySelector('.vals').value)};});}
+function preview(){const lf=loopFields();
+ const texts=lf.filter(f=>f.kind=='text');
+ const n=Math.max(1,...texts.map(f=>f.values.length));
+ const lines=[];
+ for(let i=0;i<n;i++){lines.push('Loop '+(i+1)+'/'+n+': '+lf.map(f=>{
+  const fld=FIELDS.find(x=>String(x.entry)==String(f.entry));
+  const name=fld?('#'+(fld.index+1)+' '+fld.label):(f.kind+' field');
+  const val=f.kind=='image'?(f.image?f.image.name:'(no image)'):
+   (f.values.length?f.values[i%f.values.length]:'?');
+  return name+' <- '+val;}).join(' | '));}
+ $('preview').textContent=lines.join('\\n');}
+$('addtext').onclick=()=>addText(null);
+$('addimage').onclick=addImage;
 $('inspect').onclick=async()=>{const url=$('url').value.trim();
- $('fields').textContent='Inspecting…';
- const r=await fetch('/api/inspect',{method:'POST',headers:{'Content-Type':'application/json'},
+ $('fields').textContent='Inspecting...';
+ try{const r=await fetch('/api/inspect',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({url})});const d=await r.json();
- if(d.error){$('fields').textContent=d.error;return;}
- FIELDS=d.fields;$('rows').innerHTML='';
- $('fields').innerHTML='<b>'+FIELDS.length+' field(s), in order:</b><br>'+FIELDS.map(f=>
-  '#'+(f.index+1)+' '+f.label+' ['+f.kind+'/'+f.semantic+(f.required?', required':'')+']').join('<br>');
- FIELDS.forEach(addRow);};
-function shotMeta(id){const f=$(id).files[0];
- return f?{name:f.name,type:f.type,size:f.size}:null;}
-async function run(dry){
- const url=$('url').value.trim(),entries=parseEntries($('entries').value);
+  if(d.error){$('fields').textContent=d.error;return;}
+  FIELDS=d.fields;
+  $('fields').innerHTML='<b>'+FIELDS.length+' field(s), in order:</b><br>'+FIELDS.map(f=>
+   '#'+(f.index+1)+' '+f.label+' ['+f.kind+'/'+f.semantic+(f.required?', required':'')+']').join('<br>');
+  document.querySelectorAll('#tfields .fsel').forEach(sel=>fieldOptions(sel,sel.value));
+  preview();
+ }catch(e){$('fields').textContent='Inspect failed: '+e;}};
+async function run(dry){const url=$('url').value.trim(),lf=loopFields();
  const ul=$('results');ul.innerHTML='';
- if(!url||!entries.length){ul.innerHTML='<li class="bad">Need a form link and at least one entry.</li>';return;}
- if(!dry&&!confirm('Submit '+entries.length+' entr'+(entries.length==1?'y':'ies')+' to this form?'))return;
+ if(!url){ul.innerHTML='<li class="bad">Need a form link.</li>';return;}
+ const n=Math.max(1,...lf.filter(f=>f.kind=='text').map(f=>f.values.length));
+ if(!dry&&!confirm('Submit loop of '+n+' entr'+(n==1?'y':'ies')+' to this form?'))return;
  $('dry').disabled=$('go').disabled=true;
- ul.innerHTML='<li>'+(dry?'Dry-running':'Submitting')+' '+entries.length+'…</li>';
- const shots=[shotMeta('shot1'),shotMeta('shot2')].slice(0,entries.length);
- try{
-  const r=await fetch('/api/fill',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({url,entries:$('entries').value,twitter_links:$('twitter').value,
-    screenshots:shots.some(Boolean)?shots:[],template:FIELDS.length?template():null,dry_run:dry})});
+ ul.innerHTML='<li>'+(dry?'Dry-running':'Submitting')+' loop...</li>';
+ try{const r=await fetch('/api/fill',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({url:url,loop_fields:lf,dry_run:dry})});
   const d=await r.json();
   if(!r.ok){ul.innerHTML='<li class="bad">'+(d.error||('HTTP '+r.status))+'</li>';return;}
   ul.innerHTML=d.results.map(x=>{
    const cls=x.outcome=='submitted'||x.outcome=='dry_run'?'ok':x.outcome=='dedup'?'dup':'bad';
    const li=document.createElement('li');li.className=cls;
-   li.textContent=x.value+' — '+x.outcome+': '+x.detail;return li.outerHTML;}).join('');
+   li.textContent=x.value+' - '+x.outcome+': '+x.detail;return li.outerHTML;}).join('');
  }catch(e){ul.innerHTML='<li class="bad">Request failed: '+e+'</li>';}
- finally{$('dry').disabled=$('go').disabled=false;}
-}
+ finally{$('dry').disabled=$('go').disabled=false;}}
 $('dry').onclick=()=>run(true);$('go').onclick=()=>run(false);
 async function cookieOp(op){const r=await fetch('/api/cookie',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,chunk:$('cookie').value})});const d=await r.json();$('cookiestatus').textContent=d.status||d.error||'';if(op=='add')$('cookie').value='';}
 $('addcookie').onclick=()=>cookieOp('add');$('clearcookie').onclick=()=>cookieOp('clear');
 $('setproxy').onclick=async()=>{const r=await fetch('/api/proxy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({proxy:$('proxy').value})});const d=await r.json();$('proxystatus').textContent=d.status||d.error||'';};
+addText(null);
 </script></body></html>
 """
 LOGIN = """<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -323,63 +323,64 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self.send_json({"error": "bad JSON"}, 400)
             url = str(req.get("url") or "").strip()
-            entries = parse_entries(req.get("entries"))
             dry = bool(req.get("dry_run"))
             if not valid_form_url(url):
                 return self.send_json(
                     {"error": "link must be a Google Forms https link "
                               "(docs.google.com/forms or forms.gle)"}, 400)
-            if not entries:
-                return self.send_json({"error": "no entries"}, 400)
-            if len(entries) > MAX_ENTRIES:
-                return self.send_json(
-                    {"error": "too many entries (max %d)" % MAX_ENTRIES}, 400)
-            # Twitter batch: comma-separated, paired by order.
-            twitter_raw = req.get("twitter_links")
-            twitters = ([str(x).strip() for x in twitter_raw]
-                        if isinstance(twitter_raw, list)
-                        else parse_entries(twitter_raw))
-            twitters = [t for t in twitters if t]
-            if twitters and len(twitters) != len(entries):
-                return self.send_json({"error":
-                    "twitter links (%d) must match entries (%d), paired "
-                    "by order" % (len(twitters), len(entries))}, 400)
-            for t in twitters:
-                if not validate_twitter(t):
-                    return self.send_json(
-                        {"error": "invalid twitter/x link or handle: " + t}, 400)
-            # Screenshots: [{name,type,size}] paired by order (metadata
-            # only server-side; bytes are never submitted - see filler).
-            shots = req.get("screenshots") or []
-            if not isinstance(shots, list):
-                return self.send_json({"error": "screenshots must be a list"}, 400)
-            shots = [x for x in shots if x]
-            if shots and len(shots) != len(entries):
-                return self.send_json({"error":
-                    "screenshots (%d) must match entries (%d), paired "
-                    "by order" % (len(shots), len(entries))}, 400)
-            for x in shots:
-                if not isinstance(x, dict) or not str(x.get("name") or ""):
-                    return self.send_json({"error": "bad screenshot"}, 400)
-                if int(x.get("size") or 0) > 5 * 1024 * 1024:
-                    return self.send_json(
-                        {"error": "screenshot over 5 MB: " + str(x["name"])}, 400)
-                if not str(x.get("type") or "").startswith("image/"):
-                    return self.send_json(
-                        {"error": "screenshot must be an image: "
-                                  + str(x["name"])}, 400)
-            template = req.get("template") or None
-            if template is not None and not isinstance(template, list):
-                return self.send_json({"error": "template must be a list"}, 400)
+            loop_fields = req.get("loop_fields")
+            if loop_fields is None:
+                # Legacy payload -> loop fields (old simple flow).
+                entries = parse_entries(req.get("entries"))
+                if not entries:
+                    return self.send_json({"error": "no entries"}, 400)
+                loop_fields = [{"kind": "text", "entry": None,
+                                "values": entries}]
+                tw = req.get("twitter_links")
+                twitters = ([str(x).strip() for x in tw if str(x).strip()]
+                            if isinstance(tw, list) else parse_entries(tw))
+                if twitters:
+                    loop_fields.append({"kind": "text", "entry": None,
+                                        "values": twitters, "_twitter": True})
+                shots = [x for x in (req.get("screenshots") or []) if x]
+                if shots:
+                    loop_fields.append({"kind": "image", "entry": None,
+                                        "image": shots[0]})
+            if not isinstance(loop_fields, list) or not loop_fields:
+                return self.send_json({"error": "no template fields"}, 400)
+            # validate batches / image, normalise values
+            for f in loop_fields:
+                if not isinstance(f, dict):
+                    return self.send_json({"error": "bad template field"}, 400)
+                kind = f.get("kind", "text")
+                if kind == "text":
+                    vals = f.get("values")
+                    if isinstance(vals, str):
+                        vals = parse_entries(vals)
+                    vals = [str(v).strip() for v in (vals or []) if str(v).strip()]
+                    if not vals:
+                        return self.send_json(
+                            {"error": "a text field has no values"}, 400)
+                    f["values"] = vals
+                elif kind == "image":
+                    img = f.get("image")
+                    if img:
+                        if int(img.get("size") or 0) > 5 * 1024 * 1024:
+                            return self.send_json(
+                                {"error": "image over 5 MB"}, 400)
+                        if not str(img.get("type") or "").startswith("image/"):
+                            return self.send_json(
+                                {"error": "image field must be an image"}, 400)
+                elif kind != "fixed":
+                    return self.send_json({"error": "bad field kind"}, 400)
+            iterations, abort = expand_loop([dict(f) for f in loop_fields])
+            if abort:
+                return self.send_json({"error": abort}, 400)
             results = []
-            for i, value in enumerate(entries):  # sequential, once each
-                code, outcome, detail = fill_multi(
-                    url, value,
-                    twitter=twitters[i] if twitters else None,
-                    screenshot=shots[i] if shots else None,
-                    template=template, dry_run=dry)
-                results.append({"value": value, "code": code,
-                                "outcome": outcome, "detail": detail})
+            for code, outcome, detail in fill_loop(url, loop_fields, dry_run=dry):
+                results.append({"value": detail.split(":")[0],
+                                "code": code, "outcome": outcome,
+                                "detail": detail})
             return self.send_json({"dry_run": dry, "results": results})
         return self.send_json({"error": "not found"}, 404)
 

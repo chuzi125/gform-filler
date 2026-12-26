@@ -35,6 +35,7 @@ PAGES = {
       <div>GOKA Username *</div><input type="text" name="entry.111" aria-required="true">
       <div>Upload Telegram subscriber screenshot *</div>
       <input type="file" name="entry.444" aria-required="true"></body></html>""",
+    "/forms/d/e/MODERN/viewform": """<html><script>var FB_PUBLIC_LOAD_DATA_=[null,[null,[[1,"GOKA Username",null,0,[[111,null,1]]],[2,"Twitter post link",null,0,[[222,null,1]]],[3,"Upload screenshot",null,13,[[444,null,1]]]]]];</script></html>""",
     "/forms/d/e/DUP/viewform": """<html><body>
       <div>Username</div><input type="text" name="entry.111">
       <div>GOKA Username</div><input type="text" name="entry.222"></body></html>""",
@@ -227,6 +228,64 @@ def main():
         base + "/forms/d/e/SHOT/viewform", "Chuzi", screenshot=shot)
     check("screenshot submit aborts, no partial POST",
           code == 1 and "file-upload" in detail and len(SUBMITS) == before)
+
+    # --- regression: modern form, fields only in load data ---
+    fields, abort = gf.inspect_form(base + "/forms/d/e/MODERN/viewform")
+    check("REGRESSION modern load-data fields parsed in order",
+          not abort and [f["entry"] for f in fields] == ["111", "222", "444"]
+          and fields[2]["kind"] == "file" and fields[0]["required"])
+
+    # --- loop architecture ---
+    tw = base + "/forms/d/e/TWITTER/viewform"
+    before = len(SUBMITS)
+    res = gf.fill_loop(tw, [
+        {"kind": "text", "entry": "111", "values": ["LoopA", "LoopB"]},
+        {"kind": "text", "entry": "222", "values": ["https://x.com/one"]},
+    ])
+    check("loop 1 link x 2 usernames reuses link",
+          len(res) == 2 and all(r[0] == 0 for r in res)
+          and len(SUBMITS) == before + 2
+          and SUBMITS[-2][1]["entry.222"] == SUBMITS[-1][1]["entry.222"] == ["https://x.com/one"]
+          and SUBMITS[-2][1]["entry.111"] == ["LoopA"]
+          and SUBMITS[-1][1]["entry.111"] == ["LoopB"])
+    before = len(SUBMITS)
+    res = gf.fill_loop(tw, [
+        {"kind": "text", "entry": "111", "values": ["Solo"]},
+        {"kind": "text", "entry": "222",
+         "values": ["https://x.com/a", "https://x.com/b"]},
+    ])
+    check("loop vice versa 2 links x 1 username",
+          len(res) == 2 and len(SUBMITS) == before + 2
+          and SUBMITS[-2][1]["entry.111"] == SUBMITS[-1][1]["entry.111"] == ["Solo"]
+          and SUBMITS[-1][1]["entry.222"] == ["https://x.com/b"])
+    res = gf.fill_loop(tw, [
+        {"kind": "text", "entry": "111", "values": ["a", "b", "c"]}])
+    check("loop >2 cap aborts", res[0][0] == 1 and "cap is 2" in res[0][2])
+    # shared image dry-run, out of loop
+    shot = base + "/forms/d/e/SHOT/viewform"
+    before = len(SUBMITS)
+    res = gf.fill_loop(shot, [
+        {"kind": "text", "entry": "111", "values": ["ImgA", "ImgB"]},
+        {"kind": "image", "entry": "444",
+         "image": {"name": "shared.png", "type": "image/png", "size": 10}},
+    ], dry_run=True)
+    check("shared image dry-run both iterations, nothing sent",
+          len(res) == 2 and all("shared.png" in r[2] for r in res)
+          and "loop 2/2" in res[1][2] and len(SUBMITS) == before)
+    res = gf.fill_loop(shot, [
+        {"kind": "text", "entry": "111", "values": ["ImgA"]},
+        {"kind": "image", "entry": "444",
+         "image": {"name": "s.png", "type": "image/png", "size": 10}}])
+    check("shared image submit honest abort, no POST",
+          res[0][0] == 1 and "file-upload" in res[0][2]
+          and len(SUBMITS) == before)
+    # old simple flow via loop, no inspect mapping
+    before = len(SUBMITS)
+    res = gf.fill_loop(one, [{"kind": "text", "entry": None,
+                              "values": ["OldFlow"]}])
+    check("old one-field flow via loop", res[0][0] == 0
+          and SUBMITS[-1][1]["entry.111"] == ["OldFlow"])
+
 
     srv.shutdown()
     failed = [n for n, ok in checks if not ok]

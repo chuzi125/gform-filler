@@ -478,6 +478,47 @@ def _label_before(html, pos):
     return ""
 
 
+def _load_data_fields(html):
+    """[(title, entry, kind, required)] from FB_PUBLIC_LOAD_DATA_ or
+    regex fallback. Item shape: [qid, title, desc, type, [[entry,
+    options, required], ...], ...]; type 13=file, 2/3/4=choice."""
+    out = []
+    m = re.search(r"FB_PUBLIC_LOAD_DATA_\s*=\s*(\[.*?)\s*;\s*</script>",
+                  html, re.S)
+    data = None
+    if m:
+        try:
+            data = json.loads(m.group(1))
+        except Exception:
+            data = None
+    def walk(node):
+        if isinstance(node, list):
+            if (len(node) >= 5 and isinstance(node[1], str)
+                    and isinstance(node[3], int)
+                    and isinstance(node[4], list) and node[4]
+                    and isinstance(node[4][0], list) and node[4][0]
+                    and isinstance(node[4][0][0], int)):
+                kind = ("file" if node[3] == 13 else
+                        "radio" if node[3] in (2, 3, 4) else "text")
+                req = len(node[4][0]) > 2 and bool(node[4][0][2])
+                out.append((html_lib.unescape(node[1]),
+                            str(node[4][0][0]), kind, req))
+                return
+            for x in node:
+                walk(x)
+    if data is not None:
+        walk(data)
+    if not out:
+        for mm in re.finditer(r'"([^"]{2,120})",[^]]*?\[\[(\d{6,}),', html):
+            out.append((html_lib.unescape(mm.group(1)), mm.group(2),
+                        "text", False))
+    seen, uniq = set(), []
+    for t in out:
+        if t[1] not in seen:
+            seen.add(t[1]); uniq.append(t)
+    return uniq
+
+
 def parse_fields(html):
     """All fillable entry.N fields: [{entry, label, kind}]."""
     fields, order = {}, []
@@ -506,6 +547,13 @@ def parse_fields(html):
             f["label"] = (attrs.get("aria-label", "")
                           or _label_before(html, m.start()))
 
+    if not fields:
+        # Modern viewform pages carry fields only in FB_PUBLIC_LOAD_DATA_
+        # (JS-rendered, no <input> tags). Dropping this fallback was the
+        # 26 Dec "nothing works" regression: real forms parsed as 0 fields.
+        for title, entry, kind, req in _load_data_fields(html):
+            f = ensure(entry)
+            f["label"] = title; f["kind"] = kind; f["required"] = req
     out = [fields[e] for e in order]
     for i, f in enumerate(out):
         f["index"] = i
@@ -908,6 +956,131 @@ def fill_multi(url, primary, twitter=None, screenshot=None, template=None,
          "detail": preview + " || " + detail})
     return (0, "submitted", detail + " | " + preview) if ok else \
         (1, "failed", detail)
+
+
+MAX_LOOP = 2  # Chuzi + Sl1cedbread standing cap; >2 aborts, never expands
+
+def expand_loop(loop_fields):
+    """loop_fields: [{entry|index, kind:'text'|'fixed'|'image',
+    values:[...], fixed:str, image:{...}}]
+    Text fields are looped batches: iterations = max batch length,
+    shorter batches cycle (1 link x 2 usernames, and vice versa).
+    Image field is OUT of the loop: one shared image for all.
+    Returns (iterations, abort); iteration = [{entry,index,kind,value}]"""
+    if not loop_fields:
+        return None, "no template fields"
+    texts = [f for f in loop_fields if f.get("kind", "text") == "text"]
+    images = [f for f in loop_fields if f.get("kind") == "image"]
+    if len(images) > 1:
+        return None, "only one shared image field allowed (one image for all)"
+    for f in texts:
+        vals = [str(v).strip() for v in (f.get("values") or []) if str(v).strip()]
+        if not vals:
+            return None, "a text field has no values (comma-separated batch is empty)"
+        f["_vals"] = vals
+    n = max((len(f["_vals"]) for f in texts), default=1)
+    if n > MAX_LOOP:
+        return None, ("loop would submit %d entries, cap is %d "
+                      "(Chuzi + Sl1cedbread) - abort, nothing sent" % (n, MAX_LOOP))
+    iterations = []
+    for i in range(n):
+        it = []
+        for f in loop_fields:
+            kind = f.get("kind", "text")
+            if kind == "text":
+                val = f["_vals"][i % len(f["_vals"])]  # cycle shorter batch
+            elif kind == "fixed":
+                val = str(f.get("fixed") or "")
+                if not val:
+                    return None, "fixed field has no value"
+            else:  # image, shared, not cycled
+                val = f.get("image")
+                if not val:
+                    return None, "image field added but no image chosen"
+            it.append({"entry": f.get("entry"), "index": f.get("index"),
+                       "kind": kind, "value": val})
+        iterations.append(it)
+    return iterations, None
+
+def fill_loop(url, loop_fields, dry_run=False, dedup=None):
+    """Submit each loop iteration once. Returns list of
+    (code, outcome, detail) per iteration, or [(1,'aborted',why)]."""
+    iterations, abort = expand_loop([dict(f) for f in loop_fields])
+    if abort:
+        return [(1, "aborted", abort)]
+    # fetch/parse once, validate mapping once (same every iteration)
+    opener = _opener()
+    try:
+        final_url, html = fetch(url, opener=opener)
+    except Exception as e:
+        return [(1, "failed", str(e))]
+    abort = check_page(final_url, html)
+    if abort:
+        return [(1, "aborted", abort)]
+    fields = parse_fields(html)
+    if not fields:
+        return [(1, "aborted", "no fillable field found on form")]
+    # resolve template rows to form fields, in form order, no guessing
+    resolved = []
+    for row in iterations[0]:
+        field = None
+        if row["entry"] is not None:
+            field = next((f for f in fields if str(f["entry"]) == str(row["entry"])), None)
+        elif row["index"] is not None:
+            i = int(row["index"]); field = fields[i] if 0 <= i < len(fields) else None
+        elif len(fields) == 1:
+            field = fields[0]  # old simple flow: one field, no inspect needed
+        if field is None:
+            return [(1, "aborted", "template field not mapped to a form field "
+                     "(inspect first); fields in order: " + field_listing(fields))]
+        if any(r["field"]["entry"] == field["entry"] for r in resolved):
+            return [(1, "aborted", "template maps entry.%s twice; fields: %s"
+                     % (field["entry"], field_listing(fields)))]
+        if _blocked_label(field["label"], allow_screenshot=(row["kind"] == "image")):
+            return [(1, "aborted", "blocked field label: %s" % field["label"])]
+        if row["kind"] == "image" and field["kind"] != "file" and field["semantic"] != "screenshot":
+            return [(1, "aborted", "image field mapped to non-file field %r; fields: %s"
+                     % (field["label"], field_listing(fields)))]
+        if row["kind"] != "image" and field["kind"] == "file":
+            return [(1, "aborted", "file field %r needs the image field; fields: %s"
+                     % (field["label"], field_listing(fields)))]
+        resolved.append({"field": field, "kind": row["kind"]})
+    mapped = {r["field"]["entry"] for r in resolved}
+    missing = [f for f in fields if f.get("required") and f["entry"] not in mapped]
+    if missing:
+        return [(1, "aborted", "required field(s) unmapped: %s; fields in order: %s"
+                 % (", ".join(f["label"] or f["entry"] for f in missing),
+                    field_listing(fields)))]
+    order = sorted(range(len(resolved)), key=lambda i: resolved[i]["field"]["index"])
+    has_image = any(r["kind"] == "image" for r in resolved)
+    dedup = dedup or Dedup()
+    results = []
+    for n, it in enumerate(iterations):
+        parts = []
+        for i in order:
+            f = resolved[i]["field"]; v = it[i]["value"]
+            shown = (v.get("name", "image") if isinstance(v, dict) else v)
+            parts.append("#%d %s [%s] <- %s: %s" % (f["index"] + 1,
+                         f["label"] or f["entry"], f["semantic"],
+                         it[i]["kind"], shown))
+        preview = "loop %d/%d: %s" % (n + 1, len(iterations), " | ".join(parts))
+        if has_image:
+            if dry_run:
+                results.append((0, "dry_run", preview + " || " + SCREENSHOT_ABORT))
+            else:
+                results.append((1, "aborted", SCREENSHOT_ABORT + " Mapping was: " + preview))
+            continue
+        if dry_run:
+            results.append((0, "dry_run", "would submit " + preview)); continue
+        key = dedup_key(url, "\x00".join(str(it[i]["value"]) for i in order))
+        if not dedup.claim(key, url):
+            results.append((2, "dedup", "same form + values already submitted | " + preview)); continue
+        pairs = [("entry.%s" % resolved[i]["field"]["entry"], str(it[i]["value"])) for i in order]
+        ok, detail, unknown = submit_pairs(final_url, pairs, opener=opener)
+        dedup.finish(key, "submitted" if ok else ("unknown" if unknown else "aborted_pre_submit"), detail)
+        log({"form": form_key(url), "outcome": "submitted" if ok else "failed", "detail": preview})
+        results.append((0, "submitted", detail + " | " + preview) if ok else (1, "failed", detail + " | " + preview))
+    return results
 
 
 # -------------------------------------------------------------------- run
