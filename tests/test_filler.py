@@ -36,6 +36,9 @@ PAGES = {
       <div>Upload Telegram subscriber screenshot *</div>
       <input type="file" name="entry.444" aria-required="true"></body></html>""",
     "/forms/d/e/MODERN/viewform": """<html><script>var FB_PUBLIC_LOAD_DATA_=[null,[null,[[1,"GOKA Username",null,0,[[111,null,1]]],[2,"Twitter post link",null,0,[[222,null,1]]],[3,"Upload screenshot",null,13,[[444,null,1]]]]]];</script></html>""",
+    "/forms/d/e/NAMELINK/viewform": """<html><body>
+      <div>Name</div><input type="text" name="entry.692343008">
+      <div>Link</div><input type="text" name="entry.1273976158"></body></html>""",
     "/forms/d/e/DUP/viewform": """<html><body>
       <div>Username</div><input type="text" name="entry.111">
       <div>GOKA Username</div><input type="text" name="entry.222"></body></html>""",
@@ -279,6 +282,58 @@ def main():
     check("shared image submit honest abort, no POST",
           res[0][0] == 1 and "file-upload" in res[0][2]
           and len(SUBMITS) == before)
+    # --- REGRESSION 26 Dec: unmapped template auto-maps by order ---
+    # Chuzi's form shape: #1 Name, #2 Link; 2 usernames x 1 link,
+    # no Inspect mapping (entry None on both template fields).
+    nl = base + "/forms/d/e/NAMELINK/viewform"
+    before = len(SUBMITS)
+    res = gf.fill_loop(nl, [
+        {"kind": "text", "entry": None, "values": ["Chuzi", "slicedbread"]},
+        {"kind": "text", "entry": None, "values": ["X.com/chuzi"]},
+    ], dry_run=True)
+    check("auto-map by order dry-run preview Name+Link, nothing sent",
+          len(res) == 2 and all(r[0] == 0 for r in res)
+          and "#1 Name" in res[0][2] and "#2 Link" in res[0][2]
+          and "Chuzi" in res[0][2] and "slicedbread" in res[1][2]
+          and res[0][2].count("X.com/chuzi") == 1
+          and len(SUBMITS) == before)
+    res = gf.fill_loop(nl, [
+        {"kind": "text", "entry": None, "values": ["Chuzi", "slicedbread"]},
+        {"kind": "text", "entry": None, "values": ["X.com/chuzi"]},
+    ])
+    check("auto-map by order submits loop reuse to right entries",
+          len(res) == 2 and all(r[0] == 0 for r in res)
+          and len(SUBMITS) == before + 2
+          and SUBMITS[-2][1]["entry.692343008"] == ["Chuzi"]
+          and SUBMITS[-1][1]["entry.692343008"] == ["slicedbread"]
+          and SUBMITS[-2][1]["entry.1273976158"] == ["X.com/chuzi"]
+          and SUBMITS[-1][1]["entry.1273976158"] == ["X.com/chuzi"])
+    # count mismatch: one unmapped template field vs two form fields
+    before = len(SUBMITS)
+    res = gf.fill_loop(nl, [
+        {"kind": "text", "entry": None, "values": ["OnlyOne"]}])
+    check("auto-map count mismatch single clear abort, no POST",
+          len(res) == 1 and res[0][0] == 1
+          and res[0][2].count("cannot auto-map") == 1
+          and "1 template field(s) vs 2 form field(s)" in res[0][2]
+          and len(SUBMITS) == before)
+    # kind mismatch: text+text template vs text+file form
+    res = gf.fill_loop(shot, [
+        {"kind": "text", "entry": None, "values": ["A"]},
+        {"kind": "text", "entry": None, "values": ["B"]}])
+    check("auto-map kind mismatch abort, no POST",
+          len(res) == 1 and res[0][0] == 1
+          and "does not match form field #2" in res[0][2]
+          and len(SUBMITS) == before)
+    # image auto-maps to file field by order (dry-run)
+    res = gf.fill_loop(shot, [
+        {"kind": "text", "entry": None, "values": ["ImgA", "ImgB"]},
+        {"kind": "image", "entry": None,
+         "image": {"name": "shared.png", "type": "image/png", "size": 10}},
+    ], dry_run=True)
+    check("auto-map image->file by order dry-run",
+          len(res) == 2 and all(r[0] == 0 for r in res)
+          and "shared.png" in res[1][2] and len(SUBMITS) == before)
     # old simple flow via loop, no inspect mapping
     before = len(SUBMITS)
     res = gf.fill_loop(one, [{"kind": "text", "entry": None,

@@ -51,7 +51,8 @@ small{color:#aaa}
 <p>Loop builder: each text field holds a comma-separated batch. The loop
 repeats for the longest batch; shorter batches cycle (1 link x 2 usernames,
 or 2 links x 1 username). One shared image field sits outside the loop.
-Inspect first to map fields in order; a one-field form works without inspect.</p>
+Unmapped template fields auto-map to form fields BY ORDER when counts and
+kinds match (text to text, image to file) - Inspect is an optional override.</p>
 <label>Google Form link</label>
 <input id="url" type="url" placeholder="https://docs.google.com/forms/d/e/.../viewform" autocomplete="off">
 <button id="inspect">Inspect form</button>
@@ -83,11 +84,13 @@ const $=id=>document.getElementById(id);let FIELDS=[];
 function parseBatch(s){return s.split(',').map(v=>v.trim()).filter(Boolean);}
 function fieldOptions(sel,prefer){sel.innerHTML='';
  if(!FIELDS.length){const o=document.createElement('option');o.value='';
-  o.textContent='(inspect to map; one-field form auto)';sel.appendChild(o);return;}
+  o.textContent='(auto-map by order)';sel.appendChild(o);return;}
+ const auto=document.createElement('option');auto.value='';
+ auto.textContent='(auto-map by order)';sel.appendChild(auto);
  FIELDS.forEach(x=>{const o=document.createElement('option');o.value=x.entry;
   o.textContent='#'+(x.index+1)+' '+x.label+' ['+x.kind+'/'+x.semantic+(x.required?', required':'')+']';
   sel.appendChild(o);});
- if(prefer)sel.value=prefer;}
+ sel.value=prefer||'';}
 function addText(prefill){const d=document.createElement('div');d.className='tfield';d.dataset.kind='text';
  const sel=document.createElement('select');sel.className='fsel';fieldOptions(sel,prefill);
  const ta=document.createElement('textarea');ta.className='vals';ta.rows=2;
@@ -116,9 +119,16 @@ function preview(){const lf=loopFields();
  const texts=lf.filter(f=>f.kind=='text');
  const n=Math.max(1,...texts.map(f=>f.values.length));
  const lines=[];
- for(let i=0;i<n;i++){lines.push('Loop '+(i+1)+'/'+n+': '+lf.map(f=>{
-  const fld=FIELDS.find(x=>String(x.entry)==String(f.entry));
-  const name=fld?('#'+(fld.index+1)+' '+fld.label):(f.kind+' field');
+ const taken=new Set(lf.filter(f=>f.entry).map(f=>String(f.entry)));
+ const remaining=FIELDS.filter(x=>!taken.has(String(x.entry)));
+ const unmapped=lf.filter(f=>!f.entry);
+ const autoMap=new Map();
+ if(FIELDS.length&&unmapped.length===remaining.length)
+  unmapped.forEach((f,j)=>autoMap.set(f,remaining[j]));
+ for(let i=0;i<n;i++){lines.push('Loop '+(i+1)+'/'+n+': '+lf.map((f,fi)=>{
+  const fld=FIELDS.find(x=>String(x.entry)==String(f.entry))||autoMap.get(f);
+  const name=fld?('#'+(fld.index+1)+' '+fld.label+(f.entry?'':' (auto by order)')):
+   ('template #'+(fi+1)+' '+f.kind+' (auto by order)');
   const val=f.kind=='image'?(f.image?f.image.name:'(no image)'):
    (f.values.length?f.values[i%f.values.length]:'?');
   return name+' <- '+val;}).join(' | '));}
@@ -378,7 +388,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": abort}, 400)
             results = []
             for code, outcome, detail in fill_loop(url, loop_fields, dry_run=dry):
-                results.append({"value": detail.split(":")[0],
+                results.append({"value": (detail.split(":")[0]
+                                if detail.startswith("loop ") else "loop"),
                                 "code": code, "outcome": outcome,
                                 "detail": detail})
             return self.send_json({"dry_run": dry, "results": results})

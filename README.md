@@ -147,8 +147,14 @@ comma-separated batch. Iterations = longest batch; shorter batches cycle:
 submits twice reusing the username. Dry-run previews every iteration's
 exact mapping in form order. Loop cap is 100 submissions (Chuzi raised it 26 Dec 2026):
 batches implying >100 abort, nothing sent.
-Inspect/semantics/order mapping unchanged; one-field forms still work
-without inspect. Image submit still honest-aborts (Google Drive picker).
+Inspect is an optional override, not required: unmapped template fields
+auto-map to form fields **by order** when counts and kinds match
+(text→text, image→file), with semantics validating the pairing (e.g. a
+batch of twitter/x links landing on a username field while a twitter
+field exists elsewhere aborts). Preview/dry-run show the auto mapping
+(`#1 Name (auto by order) <- ...`). Count or kind mismatch aborts once
+with a single clear error and the ordered field list; nothing is sent.
+Image submit still honest-aborts (Google Drive picker).
 
 Regression fixed same day: (1) literal newline inside a JS string broke
 every landing button; (2) FB_PUBLIC_LOAD_DATA_ field fallback had been

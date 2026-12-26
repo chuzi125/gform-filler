@@ -1020,19 +1020,81 @@ def fill_loop(url, loop_fields, dry_run=False, dedup=None):
     fields = parse_fields(html)
     if not fields:
         return [(1, "aborted", "no fillable field found on form")]
-    # resolve template rows to form fields, in form order, no guessing
-    resolved = []
-    for row in iterations[0]:
+    # Resolve template rows to form fields. Explicit entry/index wins
+    # (Inspect override). Unmapped rows auto-map BY ORDER to the
+    # remaining form fields when counts and kinds match (text->text,
+    # image->file); semantics validate the pairing. Count/kind
+    # mismatch or a clear semantic conflict aborts once, clearly.
+    rows0 = iterations[0]
+    explicit, unmapped = {}, []
+    for pos, row in enumerate(rows0):
         field = None
         if row["entry"] is not None:
             field = next((f for f in fields if str(f["entry"]) == str(row["entry"])), None)
+            if field is None:
+                return [(1, "aborted", "template maps entry.%s, which is not "
+                         "on this form; fields in order: %s"
+                         % (row["entry"], field_listing(fields)))]
         elif row["index"] is not None:
-            i = int(row["index"]); field = fields[i] if 0 <= i < len(fields) else None
-        elif len(fields) == 1:
-            field = fields[0]  # old simple flow: one field, no inspect needed
+            i = int(row["index"])
+            field = fields[i] if 0 <= i < len(fields) else None
+            if field is None:
+                return [(1, "aborted", "template maps field #%d, which is "
+                         "not on this form; fields in order: %s"
+                         % (i + 1, field_listing(fields)))]
         if field is None:
-            return [(1, "aborted", "template field not mapped to a form field "
-                     "(inspect first); fields in order: " + field_listing(fields))]
+            unmapped.append(pos)
+        else:
+            explicit[pos] = field
+    if unmapped:
+        taken = {f["entry"] for f in explicit.values()}
+        remaining = [f for f in fields if f["entry"] not in taken]
+        if len(unmapped) != len(remaining):
+            return [(1, "aborted",
+                     "cannot auto-map by order: %d template field(s) vs "
+                     "%d form field(s) - add/remove template fields to "
+                     "match, or Inspect and map manually; fields in "
+                     "order: %s" % (len(rows0), len(fields),
+                                     field_listing(fields)))]
+        for pos, field in zip(unmapped, remaining):
+            kind = rows0[pos]["kind"]
+            kind_ok = (field["kind"] == "file"
+                       or field["semantic"] == "screenshot") \
+                if kind == "image" else field["kind"] == "text"
+            if not kind_ok:
+                return [(1, "aborted",
+                         "cannot auto-map by order: template field #%d "
+                         "(%s) does not match form field #%d %s (%s) - "
+                         "reorder template fields, or Inspect and map "
+                         "manually; fields in order: %s"
+                         % (pos + 1, kind, field["index"] + 1,
+                            field["label"] or field["entry"],
+                            field["kind"], field_listing(fields)))]
+            # Semantic validation: a batch of twitter/x links landing
+            # on a username/phone/email field while a twitter field
+            # sits elsewhere means order and meaning disagree.
+            vals = loop_fields[pos].get("values")
+            vals = vals if isinstance(vals, list) else []
+            if kind == "text" and vals and all(
+                    validate_twitter(str(v)) and re.search(
+                        r"x\.com|twitter\.com|^@", str(v).strip())
+                    for v in vals) and field["semantic"] in (
+                    "username", "phone", "email", "telegram") and any(
+                    f["semantic"] in ("twitter_link", "twitter_handle")
+                    for f in fields if f is not field):
+                return [(1, "aborted",
+                         "cannot auto-map by order: template field #%d "
+                         "holds twitter/x links but form field #%d %s "
+                         "looks like %s, and a twitter field exists "
+                         "elsewhere - reorder, or Inspect and map "
+                         "manually; fields in order: %s"
+                         % (pos + 1, field["index"] + 1,
+                            field["label"] or field["entry"],
+                            field["semantic"], field_listing(fields)))]
+            explicit[pos] = field
+    resolved = []
+    for pos, row in enumerate(rows0):
+        field = explicit[pos]
         if any(r["field"]["entry"] == field["entry"] for r in resolved):
             return [(1, "aborted", "template maps entry.%s twice; fields: %s"
                      % (field["entry"], field_listing(fields)))]

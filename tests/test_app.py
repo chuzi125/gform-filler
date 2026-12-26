@@ -74,6 +74,9 @@ check("landing loop builder", code == 200 and
       "Template (loop)" in body and "+ Add text field" in body and
       "+ Add image field (one for all)" in body and
       "Number-matching" in body)
+check("landing auto-map by order copy",
+      "auto-map to form fields BY ORDER" in body
+      and "(auto-map by order)" in body)
 check("REGRESSION no literal newline in JS string",
       "join('\\n')" in body)
 
