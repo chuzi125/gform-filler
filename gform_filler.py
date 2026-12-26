@@ -488,7 +488,7 @@ def parse_fields(html):
             order.append(entry)
         return fields[entry]
 
-    for m in re.finditer(r"<(input|textarea)\b[^>]*>", html, flags=re.I):
+    for m in re.finditer(r"<(input|textarea|select)\b[^>]*>", html, flags=re.I):
         attrs = _attrs(m.group(0))
         em = re.match(r"entry\.(\d+)$", attrs.get("name", ""))
         if not em:
@@ -499,29 +499,18 @@ def parse_fields(html):
         f = ensure(em.group(1))
         if " required" in m.group(0) or attrs.get("aria-required") == "true":
             f["required"] = True
-        f["kind"] = itype if itype in ("radio", "checkbox", "file",
-                                       "password") else "text"
+        f["kind"] = ("select" if m.group(1).lower() == "select" else
+                     itype if itype in ("radio", "checkbox", "file",
+                                        "password") else "text")
         if not f["label"]:
             f["label"] = (attrs.get("aria-label", "")
                           or _label_before(html, m.start()))
 
-    for m in re.finditer(r"<select\b[^>]*>", html, flags=re.I):
-        attrs = _attrs(m.group(0))
-        em = re.match(r"entry\.(\d+)$", attrs.get("name", ""))
-        if em:
-            f = ensure(em.group(1))
-            f["kind"] = "select"
-            if not f["label"]:
-                f["label"] = _label_before(html, m.start())
-
-    if not fields:
-        # Modern viewform pages may carry fields only in load data:
-        # ...,"Question title",...,[[entryId,...]] — best effort.
-        for m in re.finditer(r'"([^"]{2,120})",[^]]*?\[\[(\d{6,}),', html):
-            f = ensure(m.group(2))
-            if not f["label"]:
-                f["label"] = html_lib.unescape(m.group(1))
-    return [fields[e] for e in order]
+    out = [fields[e] for e in order]
+    for i, f in enumerate(out):
+        f["index"] = i
+        f["semantic"] = classify_field(f["label"], f["kind"])
+    return out
 
 
 def check_page(final_url, html):
@@ -537,6 +526,185 @@ def check_page(final_url, html):
         if marker in low:
             return "captcha/bot-check present (%s)" % marker
     return None
+
+
+# ------------------------------------------------------------- semantics
+
+SEMANTIC_PATTERNS = [
+    ("screenshot", r"screenshot|screen ?shot|upload|attach|proof of|subscriber.*(pic|image|photo)"),
+    ("twitter_link", r"twitter|x\.com|tweet.*(link|url)|retweet.*(link|url)|post link"),
+    ("telegram", r"telegram|tg username"),
+    ("email", r"e-?mail"),
+    ("phone", r"phone|mobile|whatsapp|number|contact"),
+    ("username", r"user ?name|goka|handle|account name|your name|^name$"),
+]
+
+def classify_field(label, kind="text"):
+    """Semantic class from label+kind. Order matters: screenshot and
+    twitter-link labels often also contain username/handle words."""
+    low = (label or "").strip().lower()
+    if kind == "file":
+        return "screenshot"
+    if kind in ("radio", "checkbox", "select"):
+        return "choice"
+    if kind == "password":
+        return "blocked"
+    for name, pat in SEMANTIC_PATTERNS:
+        if re.search(pat, low):
+            if name == "twitter_link" and re.search(
+                    r"user ?name|handle|@", low) and not re.search(
+                    r"link|url|post|tweet|retweet", low):
+                return "twitter_handle"
+            return name
+    return "generic_text"
+
+def field_listing(fields):
+    return "; ".join(
+        "#%d %s [entry.%s, %s/%s%s]" % (
+            f.get("index", i) + 1, f["label"] or "(unlabelled)",
+            f["entry"], f["kind"], f.get("semantic") or
+            classify_field(f["label"], f["kind"]),
+            ", required" if f.get("required") else "")
+        for i, f in enumerate(fields))
+
+def inspect_form(url, opener=None):
+    """Fetch + parse only. Returns (fields, abort_or_None)."""
+    opener = opener or _opener()
+    final_url, html = fetch(url, opener=opener)
+    abort = check_page(final_url, html)
+    if abort:
+        return [], abort
+    return parse_fields(html), None
+
+def validate_twitter(value):
+    """Accept x.com/twitter.com URL or @handle. Return normalised or None."""
+    v = (value or "").strip()
+    if re.fullmatch(r"@?[A-Za-z0-9_]{1,15}", v):
+        return "https://x.com/" + v.lstrip("@")
+    m = re.fullmatch(
+        r"https?://(www\.)?(twitter\.com|x\.com)/[A-Za-z0-9_]{1,15}"
+        r"(/status/\d+)?/?(\?.*)?", v)
+    return v if m else None
+
+HARD_BLOCKED = ["password", "otp", "pin", "cvv", "card", "bank",
+                "deposit", "payment", "pay", "amount", "receipt",
+                "transaction"]
+SOURCES = ("primary", "twitter", "screenshot", "fixed", "skip")
+
+def _blocked_label(label, allow_screenshot=False):
+    low = (label or "").lower()
+    words = HARD_BLOCKED if allow_screenshot else BLOCKED
+    return any(re.search(r"\b" + re.escape(b) + r"\b", low)
+               for b in words)
+
+def build_mapping(fields, template=None, twitter=None, screenshot=None):
+    """Resolve template/auto mapping -> ([{field,source,fixed}], abort).
+    Never guesses: duplicate semantics, unmapped required fields, or a
+    source/type mismatch abort with the full ordered field list."""
+    listing = field_listing(fields)
+    if not fields:
+        return None, "no fillable field found"
+    for f in fields:
+        f.setdefault("semantic", classify_field(f["label"], f["kind"]))
+    rows = []
+    if template:
+        seen = set()
+        for t in template:
+            src = str(t.get("source") or "skip")
+            if src not in SOURCES:
+                return None, "bad template source %r; fields: %s" % (src, listing)
+            if src == "skip":
+                continue
+            field = None
+            if t.get("entry") is not None:
+                field = next((f for f in fields
+                              if str(f["entry"]) == str(t["entry"])), None)
+            elif t.get("index") is not None:
+                i = int(t["index"])
+                field = fields[i] if 0 <= i < len(fields) else None
+            if field is None:
+                return None, ("template maps a field not on this form; "
+                              "fields in order: %s" % listing)
+            if field["entry"] in seen:
+                return None, "template maps entry.%s twice; fields: %s" % (
+                    field["entry"], listing)
+            seen.add(field["entry"])
+            rows.append({"field": field, "source": src,
+                         "fixed": str(t.get("fixed") or "")})
+    else:
+        # Auto: one primary (username/phone/email/telegram/generic),
+        # twitter only if a link was supplied, screenshot only if a
+        # file was supplied. Duplicates of a needed semantic = abort.
+        def unique(semantics, source, needed):
+            cands = [f for f in fields if f["semantic"] in semantics]
+            if len(cands) > 1 and needed:
+                return ("ambiguous: %d %s fields, use builder template; "
+                        "fields in order: %s" % (len(cands), source, listing))
+            if len(cands) == 1 and needed:
+                rows.append({"field": cands[0], "source": source, "fixed": ""})
+            return None
+        err = unique(("twitter_link", "twitter_handle"), "twitter",
+                     twitter is not None)
+        if err: return None, err
+        err = unique(("screenshot",), "screenshot", screenshot is not None)
+        if err: return None, err
+        # Primary by priority; duplicates at top priority = ambiguous.
+        pool = []
+        for sem in ("username", "phone", "email", "telegram",
+                    "generic_text"):
+            pool = [f for f in fields if f["semantic"] == sem
+                    and f["kind"] == "text"]
+            if pool:
+                break
+        if len(pool) > 1:
+            return None, ("ambiguous: %d possible primary fields, use "
+                          "builder template; fields in order: %s"
+                          % (len(pool), listing))
+        if not pool:
+            return None, "no text field for primary entry; fields: %s" % listing
+        rows.append({"field": pool[0], "source": "primary", "fixed": ""})
+    # Validate every row + required coverage.
+    mapped = {r["field"]["entry"] for r in rows}
+    for r in rows:
+        f, src = r["field"], r["source"]
+        if _blocked_label(f["label"], allow_screenshot=(src == "screenshot")):
+            return None, "blocked field label: %s" % f["label"]
+        if src == "screenshot" and f["kind"] != "file" and f["semantic"] != "screenshot":
+            return None, ("screenshot source mapped to non-file field %r; "
+                          "fields: %s" % (f["label"], listing))
+        if src != "screenshot" and f["kind"] == "file":
+            return None, ("file field %r needs screenshot source; fields: %s"
+                          % (f["label"], listing))
+        if src in ("primary", "twitter") and f["kind"] != "text":
+            return None, ("%s source needs a text field, %r is %s; fields: %s"
+                          % (src, f["label"], f["kind"], listing))
+        if src == "fixed" and not r["fixed"]:
+            return None, "fixed source for %r has no value" % f["label"]
+        if src == "twitter" and twitter is None:
+            return None, "twitter field mapped but no twitter link supplied"
+        if src == "screenshot" and screenshot is None:
+            return None, "screenshot field mapped but no screenshot supplied"
+    missing = [f for f in fields if f.get("required")
+               and f["entry"] not in mapped]
+    if missing:
+        return None, ("required field(s) unmapped: %s; fields in order: %s"
+                      % (", ".join(f["label"] or f["entry"] for f in missing),
+                         listing))
+    rows.sort(key=lambda r: r["field"].get("index", 0))
+    return rows, None
+
+def mapping_preview(rows, primary, twitter=None, screenshot=None):
+    parts = []
+    for r in rows:
+        f, src = r["field"], r["source"]
+        val = {"primary": primary, "twitter": twitter or "",
+               "fixed": r["fixed"],
+               "screenshot": (screenshot or {}).get("name", "screenshot")
+               if isinstance(screenshot, dict) else str(screenshot or "")}[src]
+        parts.append("#%d %s [%s] <- %s: %s" % (
+            f.get("index", 0) + 1, f["label"] or f["entry"],
+            f["semantic"], src, val))
+    return " | ".join(parts)
 
 
 def pick_field(fields, label_contains=None):
@@ -621,21 +789,75 @@ def submit(form_url, entry, value, opener=None):
     return False, "submit HTTP %s" % status, False
 
 
-# -------------------------------------------------------------------- run
 
-def fill(url, value, dry_run=False, label_contains=None, dedup=None):
-    """Returns (exit_code, outcome, detail). Value never logged."""
-    if not value or not value.strip():
+def submit_pairs(form_url, pairs, opener=None):
+    """One POST, pairs already in form order."""
+    if "/viewform" in form_url:
+        action = form_url.split("/viewform")[0] + "/formResponse"
+    elif "/formResponse" in form_url:
+        action = form_url.split("?")[0]
+    else:
+        action = form_url.rstrip("/") + "/formResponse"
+    body_pairs = list(pairs) + [("fvv", "1"), ("draftResponse", "[]"),
+        ("pageHistory", "0"),
+        ("fbzx", str(random.randint(10 ** 18, 10 ** 19 - 1))),
+        ("submit", "Submit")]
+    req = urllib.request.Request(
+        action, data=urllib.parse.urlencode(body_pairs).encode(),
+        headers=_headers({"Content-Type": "application/x-www-form-urlencoded",
+                          "Referer": form_url}))
+    try:
+        with (opener or _opener()).open(req, timeout=TIMEOUT) as r:
+            status, final = r.status, r.geturl()
+            text = r.read().decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as e:
+        return False, "submit HTTP %s" % e.code, False
+    except Exception as e:  # noqa: BLE001
+        return False, "submit outcome unknown: %s" % _redact(e), True
+    low = text.lower()
+    if "accounts.google.com" in final:
+        return False, "submit hit Google sign-in", False
+    if status == 200 and any(x in low for x in
+                             ("recorded", "thank", "submitted",
+                              "response has been")):
+        return True, "submitted, confirmation seen (HTTP 200)", False
+    if status == 200:
+        return False, "HTTP 200 but no confirmation seen", True
+    return False, "submit HTTP %s" % status, False
+
+SCREENSHOT_ABORT = (
+    "screenshot mode: form has a file-upload field. Google requires "
+    "the respondent to be signed into a Google Account for file-upload "
+    "questions (no setting turns this off; files land in the form "
+    "owner's Drive). The upload itself runs through Google's signed-in "
+    "Drive picker with internal tokens - there is no documented "
+    "formResponse file POST, so this filler will not fake it or submit "
+    "a partial entry. Link Google on the landing page (paste cookie "
+    "chunks from your own signed-in browser; if Google shows a number-"
+    "matching prompt, tap the same number on your phone - never give "
+    "this site a password/OTP), then submit screenshot forms in that "
+    "signed-in browser, or use this filler for the text fields only "
+    "if the screenshot field is optional and left unmapped.")
+
+def fill_multi(url, primary, twitter=None, screenshot=None, template=None,
+               dry_run=False, label_contains=None, dedup=None):
+    """Multi-field fill. screenshot: {name,type,size} metadata (bytes are
+    never submitted - see SCREENSHOT_ABORT). Returns (code,outcome,detail)."""
+    if not primary or not primary.strip():
         return 1, "aborted", "empty value"
+    if twitter is not None:
+        twitter = validate_twitter(twitter)
+        if not twitter:
+            return 1, "aborted", "invalid twitter/x link or handle"
     dedup = dedup or Dedup()
-    key = dedup_key(url, value)
+    key = dedup_key(url, primary)
     claimed = False
     if not dry_run:
         if not dedup.claim(key, url):
             log({"form": form_key(url), "outcome": "dedup"})
             return 2, "dedup", "same form + value already submitted"
         claimed = True
-    opener = _opener()  # one session: fetch cookies carry to submit
+    opener = _opener()
     try:
         final_url, html = fetch(url, opener=opener)
     except Exception as e:  # noqa: BLE001
@@ -643,30 +865,57 @@ def fill(url, value, dry_run=False, label_contains=None, dedup=None):
             dedup.finish(key, "aborted_pre_submit", str(e))
         log({"form": form_key(url), "outcome": "failed", "detail": str(e)})
         return 1, "failed", str(e)
-
     abort = check_page(final_url, html)
-    field = None
+    rows = None
     if not abort:
-        field, abort = pick_field(parse_fields(html), label_contains)
+        fields = parse_fields(html)
+        if label_contains:
+            rows, abort = build_mapping(fields, template, twitter, screenshot)
+            if rows and not any(label_contains.lower() in
+                                (r["field"]["label"] or "").lower()
+                                for r in rows):
+                rows, abort = None, ("no mapped field label contains %r; "
+                                     "fields: %s" % (label_contains,
+                                                      field_listing(fields)))
+        else:
+            rows, abort = build_mapping(fields, template, twitter, screenshot)
     if abort:
         if claimed:
             dedup.finish(key, "aborted_pre_submit", abort)
         log({"form": form_key(url), "outcome": "aborted", "detail": abort})
         return 1, "aborted", abort
-
+    preview = mapping_preview(rows, primary, twitter, screenshot)
+    if any(r["source"] == "screenshot" for r in rows):
+        if dry_run:
+            return 0, "dry_run", "mapping: " + preview + " || " + SCREENSHOT_ABORT
+        if claimed:
+            dedup.finish(key, "aborted_pre_submit", SCREENSHOT_ABORT)
+        log({"form": form_key(url), "outcome": "aborted",
+             "detail": "screenshot upload not automatable"})
+        return 1, "aborted", SCREENSHOT_ABORT + " Mapping was: " + preview
     if dry_run:
-        detail = "would submit 1 field (%s) = entry.%s" % (
-            field["label"] or "unlabelled", field["entry"])
-        log({"form": form_key(url), "outcome": "dry_run", "detail": detail})
-        return 0, "dry_run", detail
-
-    ok, detail, unknown = submit(final_url, field["entry"], value,
-                                 opener=opener)
+        log({"form": form_key(url), "outcome": "dry_run", "detail": preview})
+        return 0, "dry_run", "would submit in order: " + preview
+    pairs = []
+    for r in rows:
+        val = {"primary": primary, "twitter": twitter,
+               "fixed": r["fixed"]}[r["source"]]
+        pairs.append(("entry.%s" % r["field"]["entry"], val))
+    ok, detail, unknown = submit_pairs(final_url, pairs, opener=opener)
     dedup.finish(key, "submitted" if ok else
                  ("unknown" if unknown else "aborted_pre_submit"), detail)
     log({"form": form_key(url), "outcome": "submitted" if ok else "failed",
-         "field": field["label"], "detail": detail})
-    return (0, "submitted", detail) if ok else (1, "failed", detail)
+         "detail": preview + " || " + detail})
+    return (0, "submitted", detail + " | " + preview) if ok else \
+        (1, "failed", detail)
+
+
+# -------------------------------------------------------------------- run
+
+def fill(url, value, dry_run=False, label_contains=None, dedup=None):
+    """Back-compat single-primary fill (auto semantics)."""
+    return fill_multi(url, value, dry_run=dry_run,
+                      label_contains=label_contains, dedup=dedup)
 
 
 def main(argv=None):
@@ -674,6 +923,8 @@ def main(argv=None):
     p.add_argument("url")
     p.add_argument("value")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--twitter", default=None,
+                   help="twitter/x link or @handle for twitter field")
     p.add_argument("--label-contains", default=None,
                    help="abort unless the field label contains this")
     p.add_argument("--reset-dedup", action="store_true",
@@ -683,8 +934,9 @@ def main(argv=None):
         existed = Dedup().reset(dedup_key(a.url, a.value))
         print("dedup reset" if existed else "no dedup record")
         return 0
-    code, outcome, detail = fill(a.url, a.value, dry_run=a.dry_run,
-                                 label_contains=a.label_contains)
+    code, outcome, detail = fill_multi(
+        a.url, a.value, twitter=a.twitter, dry_run=a.dry_run,
+        label_contains=a.label_contains)
     print("%s: %s" % (outcome, detail))
     return code
 

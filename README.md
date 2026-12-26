@@ -1,7 +1,10 @@
-# gform-filler — one entry, one field, submit
+# gform-filler — semantic multi-field Google Form filler
 
 Fast automatic Google Form filler: 1 GET + 1 POST, no browser, stdlib only.
-Built for single-field promo forms (e.g. GOKA username/number only).
+Inspect counts fields in form order with kind, label, required and semantic
+class (username/goka, phone, twitter_link, twitter_handle, telegram, email,
+screenshot/file, generic_text, choice). Ambiguous or unmapped-required
+mappings abort with the ordered field list — never guessed.
 
 ## Usage
 
@@ -100,3 +103,36 @@ Dockerfile also included for Docker Apps / any registry.
 ./bin/altr tunnel 8080          # public https URL, app password still on
 ```
 Tunnel lives while the local server + tunnel process run.
+
+
+## Modes (26 Dec 2026)
+
+- **Builder template (landing):** Inspect form → field list in order →
+  one template row per field to fill (Add template field for more), each
+  mapped to a detected field + source: `primary`, `twitter`,
+  `screenshot`, `fixed`, `skip`. Live mapping preview; dry-run shows the
+  exact server mapping in form order before anything is sent.
+- **Twitter link mode:** second comma-separated batch, paired by order
+  with entries (max 2). Count mismatch or non-x.com/twitter.com link
+  aborts. Username field still filled. CLI: `--twitter https://x.com/...`
+  or `--twitter @handle`.
+- **Screenshot mode:** pick one image per entry in the landing UI, paired
+  by order, mapped to the file-upload field in the template.
+  **Verdict: not reliably automatable.** Google requires respondents to
+  sign into a Google Account for file-upload questions (no setting turns
+  it off; files land in the form owner's Drive) and the upload runs
+  through Google's signed-in Drive picker with internal tokens — there
+  is no documented `formResponse` file POST. The filler detects/maps the
+  field, dry-runs the mapping, then aborts clearly on submit instead of
+  faking success or sending a partial entry.
+- **Linking Google on the site:** sign into Google in your own browser
+  (never type password/OTP into the landing page); if Google shows a
+  number-matching prompt, tap the same number on your phone; export
+  google.com cookies with a cookie-editor extension; paste into the
+  landing page in chunks (Add chunk appends, memory only, cleared on
+  restart). That linked session covers sign-in-gated text forms;
+  screenshot upload still has to happen in that signed-in browser.
+- Multi-field submit is one POST, fields in form order, dedup per
+  form + primary value. Blocked labels (password/otp/card/bank/etc.)
+  still abort; screenshot/proof labels are allowed only when screenshot
+  source is explicitly mapped.

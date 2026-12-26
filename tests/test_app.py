@@ -13,10 +13,16 @@ import app  # noqa: E402
 from http.server import ThreadingHTTPServer  # noqa: E402
 
 calls = []
-def fake_fill(url, value, dry_run=False, **kw):
-    calls.append((url, value, dry_run))
+def fake_fill_multi(url, value, twitter=None, screenshot=None,
+                    template=None, dry_run=False, **kw):
+    calls.append((url, value, dry_run, twitter, screenshot, template))
     return 0, "dry_run" if dry_run else "submitted", "mocked"
-app.fill = fake_fill
+app.fill_multi = fake_fill_multi
+app.inspect_form = lambda url: ([{"index": 0, "entry": "111",
+    "label": "GOKA Username", "kind": "text", "semantic": "username",
+    "required": True}, {"index": 1, "entry": "222",
+    "label": "Twitter post link", "kind": "text",
+    "semantic": "twitter_link", "required": True}], None)
 
 srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
 port = srv.server_address[1]
@@ -60,7 +66,9 @@ code, body, hdrs = req("/login", b"password=test-pw", raw=True)
 cookie = hdrs.get("Set-Cookie", "").split(";")[0]
 check("login", code == 200 and cookie.startswith("gform_session="))
 code, body, _ = req("/", cookie=cookie)
-check("landing", code == 200 and "comma = new entry" in body)
+check("landing builder+twitter+screenshot", code == 200 and
+      "Builder template" in body and "Twitter/X links" in body and
+      "Screenshot for entry 1" in body and "number-matching" in body)
 
 code, body, _ = req("/api/fill", json.dumps({
     "url": "https://docs.google.com/forms/d/e/abc/viewform",
@@ -69,9 +77,59 @@ code, body, _ = req("/api/fill", json.dumps({
 d = json.loads(body)
 check("dry-run per-entry", code == 200 and len(d["results"]) == 2
       and all(r["outcome"] == "dry_run" for r in d["results"]))
-check("dry-run only, deduped", calls == [
+check("dry-run only, deduped", [c[:3] for c in calls] == [
     ("https://docs.google.com/forms/d/e/abc/viewform", "Chuzi", True),
     ("https://docs.google.com/forms/d/e/abc/viewform", "Sl1cedbread", True)])
+
+# inspect endpoint
+code, body, _ = req("/api/inspect", json.dumps(
+    {"url": "https://docs.google.com/forms/d/e/abc/viewform"}).encode(),
+    cookie=cookie)
+d = json.loads(body)
+check("inspect fields order/semantic", code == 200 and
+      [f["semantic"] for f in d["fields"]] == ["username", "twitter_link"])
+
+# twitter pairing + template passthrough
+calls.clear()
+tmpl = [{"entry": "111", "source": "primary"},
+        {"entry": "222", "source": "twitter"}]
+code, body, _ = req("/api/fill", json.dumps({
+    "url": "https://docs.google.com/forms/d/e/abc/viewform",
+    "entries": "Chuzi, Sl1cedbread",
+    "twitter_links": "https://x.com/a, https://x.com/b",
+    "template": tmpl, "dry_run": True}).encode(), cookie=cookie)
+check("twitter paired by order", code == 200 and
+      [c[3] for c in calls] == ["https://x.com/a", "https://x.com/b"] and
+      all(c[5] == tmpl for c in calls))
+code, body, _ = req("/api/fill", json.dumps({
+    "url": "https://docs.google.com/forms/d/e/abc/viewform",
+    "entries": "Chuzi, Sl1cedbread",
+    "twitter_links": "https://x.com/a", "dry_run": True}).encode(),
+    cookie=cookie)
+check("twitter count mismatch 400", code == 400)
+code, body, _ = req("/api/fill", json.dumps({
+    "url": "https://docs.google.com/forms/d/e/abc/viewform",
+    "entries": "Chuzi, Sl1cedbread",
+    "twitter_links": "https://evil.com/a, https://x.com/b",
+    "dry_run": True}).encode(), cookie=cookie)
+check("twitter invalid 400", code == 400)
+
+# screenshot pairing validation
+calls.clear()
+code, body, _ = req("/api/fill", json.dumps({
+    "url": "https://docs.google.com/forms/d/e/abc/viewform",
+    "entries": "Chuzi, Sl1cedbread",
+    "screenshots": [{"name": "a.png", "type": "image/png", "size": 10},
+                    {"name": "b.png", "type": "image/png", "size": 10}],
+    "dry_run": True}).encode(), cookie=cookie)
+check("screenshots paired by order", code == 200 and
+      [c[4]["name"] for c in calls] == ["a.png", "b.png"])
+code, body, _ = req("/api/fill", json.dumps({
+    "url": "https://docs.google.com/forms/d/e/abc/viewform",
+    "entries": "Chuzi, Sl1cedbread",
+    "screenshots": [{"name": "a.png", "type": "image/png", "size": 10}],
+    "dry_run": True}).encode(), cookie=cookie)
+check("screenshot count mismatch 400", code == 400)
 
 srv.shutdown()
 print("FAILURES:", fails or "none")

@@ -22,7 +22,8 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from gform_filler import fill, set_cookie, cookie_diagnostic, set_proxy
+from gform_filler import (fill, fill_multi, inspect_form, validate_twitter,
+                         set_cookie, cookie_diagnostic, set_proxy)
 _COOKIE_CHUNKS=[]
 
 PASSWORD = os.environ.get("LANDING_PASSWORD", "")
@@ -36,25 +37,47 @@ ALLOWED_HOSTS = {"docs.google.com", "forms.gle", "forms.google.com",
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Form Filler</title><style>
-body{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee}
+body{font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee}
 label{display:block;margin:1rem 0 .3rem;font-weight:600}
-input,textarea{width:100%;box-sizing:border-box;padding:.7rem;border-radius:8px;border:1px solid #444;background:#1c1c1c;color:#eee;font-size:1rem}
+input,textarea,select{width:100%;box-sizing:border-box;padding:.7rem;border-radius:8px;border:1px solid #444;background:#1c1c1c;color:#eee;font-size:1rem}
 button{padding:.8rem 1.2rem;border:0;border-radius:8px;font-size:1rem;font-weight:700;cursor:pointer;margin:1rem .5rem 0 0}
-#dry{background:#333;color:#eee}#go{background:#2e7d32;color:#fff}
-button:disabled{opacity:.5}#preview{color:#9c9;font-size:.9rem;margin-top:.4rem;word-break:break-word}
+#dry{background:#333;color:#eee}#go{background:#2e7d32;color:#fff}#inspect{background:#1565c0;color:#fff}
+button:disabled{opacity:.5}#preview,#mapping{color:#9c9;font-size:.9rem;margin-top:.4rem;word-break:break-word;white-space:pre-wrap}
 li{margin:.3rem 0;word-break:break-word}.ok{color:#7e7}.bad{color:#f88}.dup{color:#fc6}
+.row{display:grid;grid-template-columns:2fr 1fr 1fr auto;gap:.4rem;margin:.4rem 0}
+small{color:#aaa}
 </style></head><body><h1>Form Filler</h1>
-<p>One-field Google Form. Paste the link, paste entries separated by commas.</p>
+<p>Inspect the form first: fields are counted in order with type + meaning.
+Then build a template: map each form field to a value source. Nothing is guessed.</p>
 <label>Google Form link</label>
 <input id="url" type="url" placeholder="https://docs.google.com/forms/d/e/.../viewform" autocomplete="off">
-<label>Entries (comma = new entry)</label>
-<textarea id="entries" rows="4" placeholder="Chuzi, Sl1cedbread"></textarea>
+<button id="inspect">Inspect form</button>
+<div id="fields"></div>
+<h2>Builder template</h2>
+<p><small>One row per field you want filled, in form order. Sources: primary entry,
+twitter link (paired by order), screenshot (paired by order), fixed text, skip.
+Add rows as needed; duplicate/required-unmapped aborts before sending.</small></p>
+<div id="rows"></div>
+<button id="addrow">+ Add template field</button>
+<div id="mapping"></div>
+<label>Entries (comma = new entry, max 2)</label>
+<textarea id="entries" rows="2" placeholder="Chuzi, Sl1cedbread"></textarea>
 <div id="preview"></div>
+<label>Twitter/X links (comma-separated, paired by order with entries)</label>
+<textarea id="twitter" rows="2" placeholder="https://x.com/a, https://x.com/b"></textarea>
+<label>Screenshot for entry 1</label><input id="shot1" type="file" accept="image/*">
+<label>Screenshot for entry 2</label><input id="shot2" type="file" accept="image/*">
+<p><small>Screenshot/file-upload forms: Google forces respondent sign-in, files go to
+form owner's Drive, upload runs in Google's signed-in picker. This site cannot fake
+that POST; it will show the mapping and abort clearly instead of partial submit.</small></p>
 <button id="dry">Dry run (send nothing)</button>
 <button id="go">Fill &amp; submit</button>
 <ul id="results"></ul>
-<hr><h2>Google cookie (sign-in forms)</h2>
-<p>Paste in pieces if copy cuts off. Each Add appends. Memory only, cleared on restart.</p>
+<hr><h2>Link Google account (sign-in / screenshot forms)</h2>
+<p><small>1. Sign into Google in your own browser (never type password/OTP here).
+2. If Google shows a number-matching prompt, tap the same number on your phone.
+3. Export cookies for google.com with a cookie-editor extension.
+4. Paste below in pieces if copy cuts off; each Add appends. Memory only, cleared on restart.</small></p>
 <textarea id="cookie" rows="4" placeholder="Paste cookie chunk"></textarea>
 <button id="addcookie">Add chunk</button><button id="clearcookie">Clear cookie</button>
 <div id="cookiestatus"></div>
@@ -62,13 +85,54 @@ li{margin:.3rem 0;word-break:break-word}.ok{color:#7e7}.bad{color:#f88}.dup{colo
 <input id="proxy" placeholder="http://100.x.x.x:8888">
 <button id="setproxy">Set proxy</button><div id="proxystatus"></div>
 <script>
-const $=id=>document.getElementById(id);
+const $=id=>document.getElementById(id);let FIELDS=[];
 function parseEntries(s){const seen=new Set(),out=[];
  for(const p of s.split(',')){const v=p.trim();
   if(v&&!seen.has(v)){seen.add(v);out.push(v);}}return out;}
 function preview(){const e=parseEntries($('entries').value);
- $('preview').textContent=e.length?e.length+' entr'+(e.length==1?'y':'ies')+': '+e.join(' | '):'';}
+ $('preview').textContent=e.length?e.length+' entr'+(e.length==1?'y':'ies')+': '+e.join(' | '):'';showMapping();}
 $('entries').addEventListener('input',preview);
+$('twitter').addEventListener('input',showMapping);
+function defaultSource(f){return f.semantic=='screenshot'?'screenshot':
+ (f.semantic=='twitter_link'||f.semantic=='twitter_handle')?'twitter':
+ f.kind=='text'?'primary':'skip';}
+function addRow(f){const d=document.createElement('div');d.className='row';
+ const sel=document.createElement('select');sel.className='fsel';
+ FIELDS.forEach(x=>{const o=document.createElement('option');o.value=x.entry;
+  o.textContent='#'+(x.index+1)+' '+x.label+' ['+x.kind+'/'+x.semantic+(x.required?', required':'')+']';
+  sel.appendChild(o);});
+ if(f)sel.value=f.entry;
+ const src=document.createElement('select');src.className='ssrc';
+ ['primary','twitter','screenshot','fixed','skip'].forEach(v=>{
+  const o=document.createElement('option');o.value=v;o.textContent=v;src.appendChild(o);});
+ src.value=f?defaultSource(f):'primary';
+ const fx=document.createElement('input');fx.className='ffixed';fx.placeholder='fixed text';
+ const del=document.createElement('button');del.textContent='x';
+ del.onclick=()=>{d.remove();showMapping();};
+ [sel,src,fx].forEach(el=>el.addEventListener('change',showMapping));
+ d.append(sel,src,fx,del);$('rows').appendChild(d);showMapping();}
+$('addrow').onclick=()=>addRow(null);
+function template(){return [...document.querySelectorAll('#rows .row')].map(d=>({
+ entry:d.querySelector('.fsel').value,source:d.querySelector('.ssrc').value,
+ fixed:d.querySelector('.ffixed').value}));}
+function showMapping(){const e=parseEntries($('entries').value),t=parseEntries($('twitter').value);
+ const lines=template().filter(r=>r.source!='skip').map(r=>{
+  const f=FIELDS.find(x=>String(x.entry)==String(r.entry));
+  const val=r.source=='primary'?(e[0]||'?'):r.source=='twitter'?(t[0]||'?'):
+   r.source=='screenshot'?'screenshot file':r.fixed;
+  return '#'+((f?f.index:0)+1)+' '+(f?f.label:r.entry)+' <- '+r.source+': '+val;});
+ $('mapping').textContent=lines.length?'Mapping (entry 1 preview):\n'+lines.join('\n'):'';}
+$('inspect').onclick=async()=>{const url=$('url').value.trim();
+ $('fields').textContent='Inspecting…';
+ const r=await fetch('/api/inspect',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({url})});const d=await r.json();
+ if(d.error){$('fields').textContent=d.error;return;}
+ FIELDS=d.fields;$('rows').innerHTML='';
+ $('fields').innerHTML='<b>'+FIELDS.length+' field(s), in order:</b><br>'+FIELDS.map(f=>
+  '#'+(f.index+1)+' '+f.label+' ['+f.kind+'/'+f.semantic+(f.required?', required':'')+']').join('<br>');
+ FIELDS.forEach(addRow);};
+function shotMeta(id){const f=$(id).files[0];
+ return f?{name:f.name,type:f.type,size:f.size}:null;}
 async function run(dry){
  const url=$('url').value.trim(),entries=parseEntries($('entries').value);
  const ul=$('results');ul.innerHTML='';
@@ -76,9 +140,11 @@ async function run(dry){
  if(!dry&&!confirm('Submit '+entries.length+' entr'+(entries.length==1?'y':'ies')+' to this form?'))return;
  $('dry').disabled=$('go').disabled=true;
  ul.innerHTML='<li>'+(dry?'Dry-running':'Submitting')+' '+entries.length+'…</li>';
+ const shots=[shotMeta('shot1'),shotMeta('shot2')].slice(0,entries.length);
  try{
   const r=await fetch('/api/fill',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({url,entries:$('entries').value,dry_run:dry})});
+   body:JSON.stringify({url,entries:$('entries').value,twitter_links:$('twitter').value,
+    screenshots:shots.some(Boolean)?shots:[],template:FIELDS.length?template():null,dry_run:dry})});
   const d=await r.json();
   if(!r.ok){ul.innerHTML='<li class="bad">'+(d.error||('HTTP '+r.status))+'</li>';return;}
   ul.innerHTML=d.results.map(x=>{
@@ -92,8 +158,8 @@ $('dry').onclick=()=>run(true);$('go').onclick=()=>run(false);
 async function cookieOp(op){const r=await fetch('/api/cookie',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,chunk:$('cookie').value})});const d=await r.json();$('cookiestatus').textContent=d.status||d.error||'';if(op=='add')$('cookie').value='';}
 $('addcookie').onclick=()=>cookieOp('add');$('clearcookie').onclick=()=>cookieOp('clear');
 $('setproxy').onclick=async()=>{const r=await fetch('/api/proxy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({proxy:$('proxy').value})});const d=await r.json();$('proxystatus').textContent=d.status||d.error||'';};
-</script></body></html>"""
-
+</script></body></html>
+"""
 LOGIN = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Form Filler — login</title><style>
@@ -180,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(min(length, 262144)) if length else b""
+        body = self.rfile.read(min(length, 12582912)) if length else b""  # screenshots b64
         if path == "/login":
             form = urllib.parse.parse_qs(body.decode(errors="ignore"))
             pw = (form.get("password") or [""])[0]
@@ -227,6 +293,28 @@ class Handler(BaseHTTPRequestHandler):
             if proxy and not proxy.startswith(("http://", "https://")):
                 return self.send_json({"error": "proxy must start http://"}, 400)
             return self.send_json({"status": set_proxy(proxy)})
+        if path == "/api/inspect":
+            if not self.authed():
+                return self.send_json({"error": "login required"}, 401)
+            try:
+                req = json.loads(body or b"{}")
+            except Exception:
+                return self.send_json({"error": "bad JSON"}, 400)
+            url = str(req.get("url") or "").strip()
+            if not valid_form_url(url):
+                return self.send_json(
+                    {"error": "link must be a Google Forms https link"}, 400)
+            try:
+                fields, abort = inspect_form(url)
+            except Exception as e:  # noqa: BLE001
+                return self.send_json({"error": str(e)}, 200)
+            if abort:
+                return self.send_json({"error": abort, "fields": []}, 200)
+            return self.send_json({"fields": [
+                {"index": f["index"], "entry": f["entry"],
+                 "label": f["label"], "kind": f["kind"],
+                 "semantic": f["semantic"],
+                 "required": bool(f.get("required"))} for f in fields]})
         if path == "/api/fill":
             if not self.authed():
                 return self.send_json({"error": "login required"}, 401)
@@ -246,9 +334,50 @@ class Handler(BaseHTTPRequestHandler):
             if len(entries) > MAX_ENTRIES:
                 return self.send_json(
                     {"error": "too many entries (max %d)" % MAX_ENTRIES}, 400)
+            # Twitter batch: comma-separated, paired by order.
+            twitter_raw = req.get("twitter_links")
+            twitters = ([str(x).strip() for x in twitter_raw]
+                        if isinstance(twitter_raw, list)
+                        else parse_entries(twitter_raw))
+            twitters = [t for t in twitters if t]
+            if twitters and len(twitters) != len(entries):
+                return self.send_json({"error":
+                    "twitter links (%d) must match entries (%d), paired "
+                    "by order" % (len(twitters), len(entries))}, 400)
+            for t in twitters:
+                if not validate_twitter(t):
+                    return self.send_json(
+                        {"error": "invalid twitter/x link or handle: " + t}, 400)
+            # Screenshots: [{name,type,size}] paired by order (metadata
+            # only server-side; bytes are never submitted - see filler).
+            shots = req.get("screenshots") or []
+            if not isinstance(shots, list):
+                return self.send_json({"error": "screenshots must be a list"}, 400)
+            shots = [x for x in shots if x]
+            if shots and len(shots) != len(entries):
+                return self.send_json({"error":
+                    "screenshots (%d) must match entries (%d), paired "
+                    "by order" % (len(shots), len(entries))}, 400)
+            for x in shots:
+                if not isinstance(x, dict) or not str(x.get("name") or ""):
+                    return self.send_json({"error": "bad screenshot"}, 400)
+                if int(x.get("size") or 0) > 5 * 1024 * 1024:
+                    return self.send_json(
+                        {"error": "screenshot over 5 MB: " + str(x["name"])}, 400)
+                if not str(x.get("type") or "").startswith("image/"):
+                    return self.send_json(
+                        {"error": "screenshot must be an image: "
+                                  + str(x["name"])}, 400)
+            template = req.get("template") or None
+            if template is not None and not isinstance(template, list):
+                return self.send_json({"error": "template must be a list"}, 400)
             results = []
-            for value in entries:  # sequential: one entry, once each
-                code, outcome, detail = fill(url, value, dry_run=dry)
+            for i, value in enumerate(entries):  # sequential, once each
+                code, outcome, detail = fill_multi(
+                    url, value,
+                    twitter=twitters[i] if twitters else None,
+                    screenshot=shots[i] if shots else None,
+                    template=template, dry_run=dry)
                 results.append({"value": value, "code": code,
                                 "outcome": outcome, "detail": detail})
             return self.send_json({"dry_run": dry, "results": results})

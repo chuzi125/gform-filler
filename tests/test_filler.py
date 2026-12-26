@@ -27,6 +27,17 @@ PAGES = {
     "/forms/d/e/GATED/viewform": None,
     "/forms/d/e/RADIO/viewform": """<html><body><div>Pick</div>
       <input type="radio" name="entry.111" value="Yes"></body></html>""",
+    "/forms/d/e/TWITTER/viewform": """<html><body>
+      <div>Twitter post link *</div><input type="text" name="entry.222" aria-required="true">
+      <div>GOKA Username *</div><input type="text" name="entry.111" aria-required="true">
+      <div>Telegram username</div><input type="text" name="entry.333"></body></html>""",
+    "/forms/d/e/SHOT/viewform": """<html><body>
+      <div>GOKA Username *</div><input type="text" name="entry.111" aria-required="true">
+      <div>Upload Telegram subscriber screenshot *</div>
+      <input type="file" name="entry.444" aria-required="true"></body></html>""",
+    "/forms/d/e/DUP/viewform": """<html><body>
+      <div>Username</div><input type="text" name="entry.111">
+      <div>GOKA Username</div><input type="text" name="entry.222"></body></html>""",
 }
 
 
@@ -144,6 +155,78 @@ def main():
     check("diagnostic core-present says IP-bound/rotated",
           "IP-bound" in gf.cookie_diagnostic("; ".join(
               "%s=v" % c for c in gf.CORE_COOKIES)))
+
+    # semantics + order preserved (twitter field first on the form)
+    fields, abort = gf.inspect_form(base + "/forms/d/e/TWITTER/viewform")
+    check("inspect order+semantics", abort is None and
+          [f["semantic"] for f in fields] ==
+          ["twitter_link", "username", "telegram"] and
+          [f["index"] for f in fields] == [0, 1, 2])
+    check("classify variants",
+          gf.classify_field("Phone number") == "phone" and
+          gf.classify_field("Twitter username") == "twitter_handle" and
+          gf.classify_field("Email address") == "email" and
+          gf.classify_field("Anything else") == "generic_text" and
+          gf.classify_field("Screenshot", "file") == "screenshot")
+    check("twitter validate",
+          gf.validate_twitter("@chuzi") == "https://x.com/chuzi" and
+          gf.validate_twitter("https://x.com/a/status/123") and
+          gf.validate_twitter("https://evil.com/a") is None)
+
+    before = len(SUBMITS)
+    code, out, detail = gf.fill_multi(
+        base + "/forms/d/e/TWITTER/viewform", "Chuzi",
+        twitter="https://x.com/chuzi/status/1", dry_run=True)
+    print("   ",code,out,detail)
+    check("twitter dry-run mapping in form order",
+          code == 0 and detail.index("Twitter") < detail.index("GOKA")
+          and len(SUBMITS) == before)
+    code, out, detail = gf.fill_multi(
+        base + "/forms/d/e/TWITTER/viewform", "Chuzi",
+        twitter="https://x.com/chuzi/status/1")
+    posted = SUBMITS[-1][1]
+    check("twitter multi submit one POST right fields",
+          code == 0 and posted.get("entry.222") ==
+          ["https://x.com/chuzi/status/1"] and
+          posted.get("entry.111") == ["Chuzi"] and
+          "entry.333" not in posted)
+    code, out, detail = gf.fill_multi(
+        base + "/forms/d/e/TWITTER/viewform", "Other")
+    check("required twitter unmapped abort, listing shown",
+          code == 1 and "unmapped" in detail and "entry.222" in detail)
+    code, out, detail = gf.fill_multi(
+        base + "/forms/d/e/DUP/viewform", "Chuzi", dry_run=True)
+    check("ambiguous duplicate username abort",
+          code == 1 and "ambiguous" in detail)
+
+    # builder template: explicit mapping incl fixed, wrong-source abort
+    tmpl = [{"entry": "222", "source": "twitter"},
+            {"entry": "111", "source": "primary"},
+            {"entry": "333", "source": "fixed", "fixed": "@chuzi_tg"}]
+    code, out, detail = gf.fill_multi(
+        base + "/forms/d/e/TWITTER/viewform", "Sl1cedbread",
+        twitter="@sl1ced", template=tmpl)
+    posted = SUBMITS[-1][1]
+    check("template submit all mapped",
+          code == 0 and posted.get("entry.333") == ["@chuzi_tg"] and
+          posted.get("entry.222") == ["https://x.com/sl1ced"])
+    code, out, detail = gf.fill_multi(
+        base + "/forms/d/e/TWITTER/viewform", "X", twitter="@x",
+        template=[{"entry": "999", "source": "primary"}], dry_run=True)
+    check("template unknown field abort", code == 1 and "not on this form" in detail)
+
+    # screenshot: dry-run mapping, real submit clear abort, nothing sent
+    before = len(SUBMITS)
+    shot = {"name": "sub.png", "type": "image/png", "size": 1234}
+    code, out, detail = gf.fill_multi(
+        base + "/forms/d/e/SHOT/viewform", "Chuzi", screenshot=shot,
+        dry_run=True)
+    check("screenshot dry-run mapping + sign-in note",
+          code == 0 and "sub.png" in detail and "signed into" in detail)
+    code, out, detail = gf.fill_multi(
+        base + "/forms/d/e/SHOT/viewform", "Chuzi", screenshot=shot)
+    check("screenshot submit aborts, no partial POST",
+          code == 1 and "file-upload" in detail and len(SUBMITS) == before)
 
     srv.shutdown()
     failed = [n for n, ok in checks if not ok]
