@@ -29,7 +29,7 @@ PASSWORD = os.environ.get("LANDING_PASSWORD", "")
 SECRET = os.environ.get("SESSION_SECRET") or (
     hashlib.sha256(("gform-landing:" + PASSWORD).encode()).hexdigest()
     if PASSWORD else "dev-only-no-password")
-MAX_ENTRIES = 200  # Chuzi + Sl1cedbread only (standing boundary)
+MAX_ENTRIES = 2  # Chuzi + Sl1cedbread only (standing boundary)
 ALLOWED_HOSTS = {"docs.google.com", "forms.gle", "forms.google.com",
                  "drive.google.com"}
 
