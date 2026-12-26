@@ -958,7 +958,7 @@ def fill_multi(url, primary, twitter=None, screenshot=None, template=None,
         (1, "failed", detail)
 
 
-MAX_LOOP = 2  # Chuzi + Sl1cedbread standing cap; >2 aborts, never expands
+MAX_LOOP = 100  # Chuzi raised cap 26 Dec 2026
 
 def expand_loop(loop_fields):
     """loop_fields: [{entry|index, kind:'text'|'fixed'|'image',

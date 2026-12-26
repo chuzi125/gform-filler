@@ -145,8 +145,8 @@ another batch field, **+ Add image field** adds the single shared image
 comma-separated batch. Iterations = longest batch; shorter batches cycle:
 1 link + 2 usernames submits twice reusing the link, 2 links + 1 username
 submits twice reusing the username. Dry-run previews every iteration's
-exact mapping in form order. Loop cap stays 2 submissions
-(Chuzi + Sl1cedbread): batches implying >2 abort, nothing sent.
+exact mapping in form order. Loop cap is 100 submissions (Chuzi raised it 26 Dec 2026):
+batches implying >100 abort, nothing sent.
 Inspect/semantics/order mapping unchanged; one-field forms still work
 without inspect. Image submit still honest-aborts (Google Drive picker).
 

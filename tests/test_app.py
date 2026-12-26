@@ -110,9 +110,9 @@ check("loop 1 link x 2 usernames = 2 results", code == 200
 code, body, _ = req("/api/fill", json.dumps({
     "url": "https://docs.google.com/forms/d/e/abc/viewform",
     "loop_fields": [{"kind": "text", "entry": "111",
-                     "values": ["a", "b", "c"]}],
+                     "values": ["v%d" % i for i in range(101)]}],
     "dry_run": True}).encode(), cookie=cookie)
-check("loop >2 cap 400", code == 400 and "cap is 2" in body)
+check("loop >100 cap 400", code == 400 and "cap is 100" in body)
 code, body, _ = req("/api/fill", json.dumps({
     "url": "https://docs.google.com/forms/d/e/abc/viewform",
     "loop_fields": [

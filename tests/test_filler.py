@@ -259,8 +259,8 @@ def main():
           and SUBMITS[-2][1]["entry.111"] == SUBMITS[-1][1]["entry.111"] == ["Solo"]
           and SUBMITS[-1][1]["entry.222"] == ["https://x.com/b"])
     res = gf.fill_loop(tw, [
-        {"kind": "text", "entry": "111", "values": ["a", "b", "c"]}])
-    check("loop >2 cap aborts", res[0][0] == 1 and "cap is 2" in res[0][2])
+        {"kind": "text", "entry": "111", "values": ["v%d" % i for i in range(101)]}])
+    check("loop >100 cap aborts", res[0][0] == 1 and "cap is 100" in res[0][2])
     # shared image dry-run, out of loop
     shot = base + "/forms/d/e/SHOT/viewform"
     before = len(SUBMITS)
